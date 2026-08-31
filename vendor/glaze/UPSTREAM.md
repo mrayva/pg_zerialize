@@ -3,8 +3,17 @@
 The vendored source is synchronized with:
 
 - Repository: <https://github.com/stephenberry/glaze>
-- Tag: `v8.0.0`
+- Tag: `v8.3.0`
 - License: MIT (`LICENSE` in this directory)
+
+Bumped from `v8.0.0` (found stale during a dependency-freshness audit). Recomputed the used-header
+set per the Updating steps below rather than diffing the old one: it changed release to release
+as warned - `glaze/tuplet/tuple.hpp` was replaced by `glaze/core/tuple.hpp`, and a new
+`glaze/util/attributes.hpp` dependency appeared (63 -> 64 files). Re-verified the local patch
+below still applies at the same two lines in the new `chrono.hpp` (upstream's surrounding code at
+that scope is otherwise unchanged between the two tags) and re-ran the full
+`using namespace std::chrono` grep sweep across the new 64-file set per the "when updating" note -
+still only the same two call sites need qualifying. Verified: full REGRESS suite green, 29/29.
 
 ## Why glaze is vendored (not apt) and pruned
 
