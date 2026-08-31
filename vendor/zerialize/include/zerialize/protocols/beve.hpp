@@ -41,6 +41,7 @@
 
 #include <zerialize/zbuffer.hpp>
 #include <zerialize/errors.hpp>
+#include <zerialize/raw_copy.hpp>
 
 namespace zerialize {
 
@@ -353,6 +354,23 @@ public:
     struct ElementsView;
     ElementsView elements() const;
 
+    // Raw encoded bytes for exactly this value - used by write_value()'s
+    // raw_copy_compatible fast path (raw_copy.hpp) to copy a value straight
+    // into a BEVE destination instead of decoding and re-encoding it. Only
+    // valid for a genuine (non-synthetic) value - see raw_copy_safe().
+    std::span<const uint8_t> raw_view() const {
+        std::string_view sv = view_.raw_beve();
+        return std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
+    }
+
+    // Typed-array-element/string-element extraction (synth_ != None)
+    // synthesizes a value on the fly with no corresponding raw byte range in
+    // the source document - write_value()'s raw-copy fast path must fall
+    // back to normal decode/re-encode for those rather than call raw_view()
+    // on them. See raw_copy.hpp's escape-hatch doc comment.
+    bool raw_copy_safe() const { return synth_ == SynthKind::None; }
+
     // ---- debug ----
     std::string to_string() const {
         if (isNull())   return "null";
@@ -630,6 +648,21 @@ public:
         append_raw(out_, b.data(), b.size());
     }
 
+    // Appends bytes that are ALREADY a complete, valid BEVE-encoded value
+    // (typically another BeveDeserializer's raw_view()) straight to the
+    // output buffer, bypassing the header/size logic above entirely - see
+    // write_value()'s raw_copy_compatible fast path in translate.hpp, and
+    // this file's own raw_copy_compatible<BeveDeserializer, BeveSerializer>
+    // specialization below. Safe because this writer (unlike e.g. CBOR's
+    // jsoncons-backed one) has no per-container item-count bookkeeping to
+    // desync - begin_array(n)/begin_map(n) write the count up front and
+    // end_array()/end_map() are no-ops (see above), so there is nothing
+    // tracking "how many values has this container seen" for a raw-copied
+    // value to leave out of sync.
+    void raw(std::span<const uint8_t> bytes) {
+        beve_detail::append_raw(out_, bytes.data(), bytes.size());
+    }
+
     void key(std::string_view k) {
         // Object keys omit the type header (the object header already says
         // "string keys"); just the compressed size + raw UTF-8 bytes.
@@ -649,6 +682,13 @@ public:
     }
     void end_array() {}
 };
+
+// BeveDeserializer and BeveSerializer are the same wire format, and
+// BeveDeserializer additionally guards synthetic (typed-array-element)
+// values via raw_copy_safe() - see raw_copy.hpp and BeveDeserializer::
+// raw_view()/raw_copy_safe() above.
+template<>
+inline constexpr bool raw_copy_compatible<BeveDeserializer, BeveSerializer> = true;
 
 struct Beve {
     static inline constexpr const char* Name = "Beve";

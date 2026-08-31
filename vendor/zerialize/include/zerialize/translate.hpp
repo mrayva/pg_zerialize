@@ -1,6 +1,7 @@
 #pragma once
 
 #include <zerialize/concepts.hpp>
+#include <zerialize/raw_copy.hpp>
 
 namespace zerialize {
 
@@ -31,6 +32,32 @@ namespace zerialize {
 // ==== Generic bridge: Reader -> Writer ===============================
 template<class V, class W>
 inline void write_value(const V& v, W& w) {
+    // v and w are the same wire format (see raw_copy.hpp) - v's bytes are
+    // already a complete, valid encoding in w's own format, so copy them
+    // straight through instead of decoding v and immediately re-encoding
+    // the same value back through w. Applies at every recursion depth: a
+    // whole document, a nested map/array, or a single scalar are all just
+    // "some bytes" to copy once this is true, so this also short-circuits
+    // every isNull()/isBool()/.../isArray() check and any recursion below.
+    //
+    // raw_copy_safe(), when V provides it, is a per-*value* escape hatch on
+    // top of raw_copy_compatible's per-*type* one - some protocols (BEVE's
+    // lazy typed-array-element views) can represent a value synthesized on
+    // the fly with no corresponding byte range in the source document at
+    // all, for just that one value; raw_copy_compatible alone can't express
+    // that, since it's a compile-time decision for the whole (V, W) pair.
+    if constexpr (raw_copy_compatible<V, W>) {
+        if constexpr (requires { v.raw_copy_safe(); }) {
+            if (v.raw_copy_safe()) {
+                w.raw(v.raw_view());
+                return;
+            }
+        } else {
+            w.raw(v.raw_view());
+            return;
+        }
+    }
+
     if (v.isNull())      { w.null(); return; }
     if (v.isBool())      { w.boolean(v.asBool()); return; }
     if (v.isInt())       { w.int64(v.asInt64()); return; }
@@ -46,23 +73,48 @@ inline void write_value(const V& v, W& w) {
 
     if (v.isMap()) {
         // We want stable iteration; use the order the reader exposes.
-        // mapKeys() returns a forward range of string_view (your StringViewRange).
-        std::size_t count = 0;
-        for (auto /*unused*/ _ : v.mapKeys()) (void)_, ++count;
+        // mapEntries(), where the protocol implements it, hands back each
+        // (key, value) pair in a single O(n) forward pass; walking the same
+        // map via mapKeys()+operator[](key) instead is O(n^2), since
+        // operator[] re-scans the map from the start on every call. Fall
+        // back to that O(n^2) path only for protocols that don't (yet)
+        // implement mapEntries().
+        if constexpr (requires { v.mapEntries(); }) {
+            std::size_t count = 0;
+            for (auto&& /*unused*/ _ : v.mapEntries()) (void)_, ++count;
 
-        w.begin_map(count);
-        for (std::string_view k : v.mapKeys()) {
-            w.key(std::string(k));
-            write_value(v[k], w);
+            w.begin_map(count);
+            for (auto&& entry : v.mapEntries()) {
+                w.key(std::string(entry.key));
+                write_value(entry.value, w);
+            }
+            w.end_map();
+        } else {
+            // mapKeys() returns a forward range of string_view (your StringViewRange).
+            std::size_t count = 0;
+            for (auto /*unused*/ _ : v.mapKeys()) (void)_, ++count;
+
+            w.begin_map(count);
+            for (std::string_view k : v.mapKeys()) {
+                w.key(std::string(k));
+                write_value(v[k], w);
+            }
+            w.end_map();
         }
-        w.end_map();
         return;
     }
 
     if (v.isArray()) {
+        // Same reasoning as mapEntries() above: elements() is an O(n)
+        // single-pass walk; arraySize()+operator[](idx) is O(n^2) for
+        // protocols whose operator[] re-scans from the start on every call.
         const std::size_t n = v.arraySize();
         w.begin_array(n);
-        for (std::size_t i = 0; i < n; ++i) write_value(v[i], w);
+        if constexpr (requires { v.elements(); }) {
+            for (auto&& elem : v.elements()) write_value(elem, w);
+        } else {
+            for (std::size_t i = 0; i < n; ++i) write_value(v[i], w);
+        }
         w.end_array();
         return;
     }

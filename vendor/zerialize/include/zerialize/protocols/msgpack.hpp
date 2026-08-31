@@ -17,6 +17,7 @@
 #include <msgpack.h> // for the writer
 #include <zerialize/zbuffer.hpp>
 #include <zerialize/errors.hpp>
+#include <zerialize/raw_copy.hpp>
 
 
 namespace zerialize {
@@ -889,13 +890,29 @@ public:
     void key_preencoded(const uint8_t* data, std::size_t len) { rs_->write_raw(data, len); }
     uint8_t* reserve_raw_append(std::size_t max_len) { return rs_->reserve_raw_append(max_len); }
     void commit_raw_append(std::size_t len) { rs_->commit_raw_append(len); }
+
+    // Appends bytes that are ALREADY a complete, valid MsgPack-encoded
+    // value (typically another MsgPackDeserializer's raw_view()) straight
+    // to the output buffer - see write_value()'s raw_copy_compatible fast
+    // path in translate.hpp, and this file's own
+    // raw_copy_compatible<MsgPackDeserializer, MsgPackSerializer>
+    // specialization below. Routes through the same raw-append primitive
+    // key_preencoded()/begin_map_preencoded() above already use.
+    void raw(std::span<const uint8_t> bytes) { rs_->write_raw(bytes); }
 };
 
 struct MsgPack {
     static inline constexpr const char* Name = "MsgPack";
-    using Deserializer   = MsgPackDeserializer; 
+    using Deserializer   = MsgPackDeserializer;
     using RootSerializer = MsgPackRootSerializer;
     using Serializer     = MsgPackSerializer;
 };
+
+// Opt into write_value()'s raw-copy fast path (see raw_copy.hpp) for
+// MsgPack -> MsgPack specifically: a MsgPackDeserializer's raw_view() is
+// always valid, complete MsgPack bytes for a MsgPackSerializer to accept
+// as-is via raw().
+template<>
+inline constexpr bool raw_copy_compatible<MsgPackDeserializer, MsgPackSerializer> = true;
 
 } // namespace zerialize

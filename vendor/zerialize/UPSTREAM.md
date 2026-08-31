@@ -4,9 +4,48 @@ The vendored source is synchronized with:
 
 - Repository: <https://github.com/mrayva/zerialize> (fork of
   <https://github.com/colinator/zerialize>)
-- Commit: `32d04de942b4b7c87dba358d97d7346ef9769cfd` (upstream: `Add
-  elements() to fix O(n^2) array decoding for consumers`)
-- Commit date: 2026-08-14
+- Commit: `6e9d417` (upstream: `Add BEVE raw-copy fast path; add
+  raw_copy_safe() per-value escape hatch`)
+- Commit date: 2026-08-27
+
+Bumped from the previous pin, `32d04de942b4b7c87dba358d97d7346ef9769cfd`
+(2026-08-14, found stale during a broader dependency-freshness audit -
+13 days / 9 commits behind). Scope of the bump (`git diff --stat
+32d04de..6e9d417` in the fork):
+
+- **New files, added verbatim**: `include/zerialize/raw_copy.hpp` (the
+  `raw_copy_compatible<V,W>` trait) and `include/zerialize/columnar.hpp`
+  (`expand_columnar()`/`collapse_columnar()` - this extension's own
+  `rows_to_<fmt>_columnar()` produces exactly the columnar shape
+  `collapse_columnar()` expects, per that file's own header comment).
+- **Verbatim file replacements** (no local patch to preserve):
+  `translate.hpp` (write_value()'s new raw-copy fast path, gated by
+  `raw_copy_compatible<V,W>` and an optional per-value `raw_copy_safe()`
+  escape hatch, plus `mapEntries()`/`elements()` single-pass iteration
+  where a protocol provides them - both `if constexpr`-gated, so
+  protocols without them keep working via the old O(n^2) fallback),
+  `zerialize.hpp` (one new `#include`), `beve.hpp`, `json.hpp` (unused by
+  this extension, kept vendored for tree consistency).
+- **Locally-patched files, reapplied by hand** (each diff against `32d04de`
+  was purely additive on the reader side, non-overlapping with this
+  extension's own writer-side local patches - see below):
+  - `msgpack.hpp`: added `MsgPackSerializer::raw(bytes)` and
+    `raw_copy_compatible<MsgPackDeserializer, MsgPackSerializer> = true`.
+    Upstream's own `raw()` targets the packer-based writer this extension
+    replaced; adapted here to route through the existing
+    `rs_->write_raw(bytes)` raw-append primitive `key_preencoded()`/
+    `begin_map_preencoded()` already use, instead of copying upstream's
+    `pk_.callback(...)` body verbatim (which doesn't exist in this
+    extension's hand-rolled writer at all).
+  - `cbor.hpp`: added `CborDeserializer::mapEntries()`/`elements()` (O(n)
+    single-pass key+value / element iteration, vs. `operator[]`'s O(n)
+    re-scan-per-call) verbatim - reader-only, doesn't touch this
+    extension's replaced RFC 8949 writer.
+  - `zera.hpp`: added `ZeraViewBase::mapEntries()` verbatim - reader-only,
+    doesn't touch this extension's preencoded-key-writer patch.
+- **Verified**: full REGRESS suite (29/29, incl. `pg_zerialize_columnar`
+  and every format's own builder/deserialization tests) green after the
+  merge and a `make && make install && make installcheck` cycle.
 
 `f0f07a1` adds one thing on top of `13f6383`: `mapEntries()` on
 `MsgPackDeserializer`/`IonDeserializer`/`BsonDeserializer`/`BeveDeserializer`
