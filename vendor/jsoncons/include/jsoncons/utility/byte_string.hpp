@@ -1,4 +1,4 @@
-// Copyright 2013-2025 Daniel Parker
+// Copyright 2013-2026 Daniel Parker
 // Distributed under the Boost license, Version 1.0.
 // (See accompanying file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 
@@ -23,9 +23,16 @@
 #include <jsoncons/config/compiler_support.hpp>
 #include <jsoncons/config/jsoncons_config.hpp>
 #include <jsoncons/conv_error.hpp>
-#include <jsoncons/utility/extension_traits.hpp>
+#include <jsoncons/utility/more_type_traits.hpp>
 
 namespace jsoncons {
+
+    template <typename InputIt>
+    struct to_bytes_result 
+    {
+        InputIt it;
+        conv_errc ec;
+    };
 
     // Algorithms
 
@@ -33,7 +40,7 @@ namespace detail {
 
     template <typename InputIt,typename Container>
     typename std::enable_if<std::is_same<typename std::iterator_traits<InputIt>::value_type,uint8_t>::value,size_t>::type
-    encode_base64_generic(InputIt first, InputIt last, const char alphabet[65], Container& result)
+    bytes_to_base64_generic(InputIt first, InputIt last, const char alphabet[65], Container& result)
     {
         std::size_t count = 0;
         unsigned char a3[3];
@@ -92,8 +99,8 @@ namespace detail {
     }
 
     template <typename InputIt,typename F,typename Container>
-    typename std::enable_if<extension_traits::is_back_insertable_byte_container<Container>::value,decode_result<InputIt>>::type 
-    decode_base64_generic(InputIt first, InputIt last, 
+    typename std::enable_if<ext_traits::is_back_insertable_byte_container<Container>::value,to_bytes_result<InputIt>>::type 
+    base64_to_bytes_generic(InputIt first, InputIt last, 
                           const uint8_t reverse_alphabet[256],
                           F f,
                           Container& result)
@@ -106,7 +113,7 @@ namespace detail {
         {
             if (!f(*first))
             {
-                return decode_result<InputIt>{first, conv_errc::conversion_failed};
+                return to_bytes_result<InputIt>{first, conv_errc::conversion_failed};
             }
 
             a4[i++] = static_cast<uint8_t>(*first++); 
@@ -144,14 +151,14 @@ namespace detail {
                 result.push_back(a3[j]);
             }
         }
-        return decode_result<InputIt>{last, conv_errc::success};
+        return to_bytes_result<InputIt>{last, conv_errc::success};
     }
 
 } // namespace detail
 
     template <typename InputIt,typename Container>
     typename std::enable_if<std::is_same<typename std::iterator_traits<InputIt>::value_type,uint8_t>::value,size_t>::type
-    encode_base16(InputIt first, InputIt last, Container& result)
+    bytes_to_base16(InputIt first, InputIt last, Container& result)
     {
         static constexpr char characters[] = "0123456789ABCDEF";
 
@@ -166,24 +173,24 @@ namespace detail {
 
     template <typename InputIt,typename Container>
     typename std::enable_if<std::is_same<typename std::iterator_traits<InputIt>::value_type,uint8_t>::value,size_t>::type
-    encode_base64url(InputIt first, InputIt last, Container& result)
+    bytes_to_base64url(InputIt first, InputIt last, Container& result)
     {
         static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                                                       "abcdefghijklmnopqrstuvwxyz"
                                                       "0123456789-_"
                                                       "\0";
-        return detail::encode_base64_generic(first, last, alphabet, result);
+        return detail::bytes_to_base64_generic(first, last, alphabet, result);
     }
 
     template <typename InputIt,typename Container>
     typename std::enable_if<std::is_same<typename std::iterator_traits<InputIt>::value_type,uint8_t>::value,size_t>::type
-    encode_base64(InputIt first, InputIt last, Container& result)
+    bytes_to_base64(InputIt first, InputIt last, Container& result)
     {
         static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                                                    "abcdefghijklmnopqrstuvwxyz"
                                                    "0123456789+/"
                                                    "=";
-        return detail::encode_base64_generic(first, last, alphabet, result);
+        return detail::bytes_to_base64_generic(first, last, alphabet, result);
     }
 
     template <typename Char>
@@ -207,8 +214,8 @@ namespace detail {
     // decode
 
     template <typename InputIt,typename Container>
-    typename std::enable_if<extension_traits::is_back_insertable_byte_container<Container>::value,decode_result<InputIt>>::type 
-    decode_base64url(InputIt first, InputIt last, Container& result)
+    typename std::enable_if<ext_traits::is_back_insertable_byte_container<Container>::value,to_bytes_result<InputIt>>::type 
+    base64url_to_bytes(InputIt first, InputIt last, Container& result)
     {
         static constexpr uint8_t reverse_alphabet[256] = {
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -228,15 +235,15 @@ namespace detail {
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
         };
-        auto retval = jsoncons::detail::decode_base64_generic(first, last, reverse_alphabet, 
+        auto retval = jsoncons::detail::base64_to_bytes_generic(first, last, reverse_alphabet, 
                                                               is_base64url<typename std::iterator_traits<InputIt>::value_type>, 
                                                               result);
-        return retval.ec == conv_errc::success ? retval : decode_result<InputIt>{retval.it, conv_errc::not_base64url};
+        return retval.ec == conv_errc::success ? retval : to_bytes_result<InputIt>{retval.it, conv_errc::not_base64url};
     }
 
     template <typename InputIt,typename Container>
-    typename std::enable_if<extension_traits::is_back_insertable_byte_container<Container>::value,decode_result<InputIt>>::type 
-    decode_base64(InputIt first, InputIt last, Container& result)
+    typename std::enable_if<ext_traits::is_back_insertable_byte_container<Container>::value,to_bytes_result<InputIt>>::type 
+    base64_to_bytes(InputIt first, InputIt last, Container& result)
     {
         static constexpr uint8_t reverse_alphabet[256] = {
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -256,20 +263,20 @@ namespace detail {
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
         };
-        auto retval = jsoncons::detail::decode_base64_generic(first, last, reverse_alphabet, 
+        auto retval = jsoncons::detail::base64_to_bytes_generic(first, last, reverse_alphabet, 
                                                              is_base64<typename std::iterator_traits<InputIt>::value_type>, 
                                                              result);
-        return retval.ec == conv_errc::success ? retval : decode_result<InputIt>{retval.it, conv_errc::not_base64};
+        return retval.ec == conv_errc::success ? retval : to_bytes_result<InputIt>{retval.it, conv_errc::not_base64};
     }
 
     template <typename InputIt,typename Container>
-    typename std::enable_if<extension_traits::is_back_insertable_byte_container<Container>::value,decode_result<InputIt>>::type 
-    decode_base16(InputIt first, InputIt last, Container& result)
+    typename std::enable_if<ext_traits::is_back_insertable_byte_container<Container>::value,to_bytes_result<InputIt>>::type 
+    base16_to_bytes(InputIt first, InputIt last, Container& result)
     {
         std::size_t len = std::distance(first,last);
         if (len & 1) 
         {
-            return decode_result<InputIt>{first, conv_errc::not_base16};
+            return to_bytes_result<InputIt>{first, conv_errc::not_base16};
         }
 
         InputIt it = first;
@@ -287,7 +294,7 @@ namespace detail {
             } 
             else 
             {
-                return decode_result<InputIt>{first, conv_errc::not_base16};
+                return to_bytes_result<InputIt>{first, conv_errc::not_base16};
             }
 
             auto b = *it++;
@@ -301,12 +308,12 @@ namespace detail {
             } 
             else 
             {
-                return decode_result<InputIt>{first, conv_errc::not_base16};
+                return to_bytes_result<InputIt>{first, conv_errc::not_base16};
             }
 
             result.push_back(val);
         }
-        return decode_result<InputIt>{last, conv_errc::success};
+        return to_bytes_result<InputIt>{last, conv_errc::success};
     }
 
     struct byte_traits
@@ -356,9 +363,9 @@ namespace detail {
         {
         }
     
-        template <typename Container>
-        constexpr explicit byte_string_view(const Container& cont,
-                          typename std::enable_if<extension_traits::is_byte_sequence<Container>::value,int>::type = 0) 
+        template <typename BytesViewLike>
+        constexpr explicit byte_string_view(const BytesViewLike& cont,
+                          typename std::enable_if<ext_traits::is_bytes_view_like<BytesViewLike>::value,int>::type = 0) 
             : data_(reinterpret_cast<const uint8_t*>(cont.data())), size_(cont.size())
         {
         }
@@ -480,6 +487,30 @@ namespace detail {
             return os;
         }
     };
+
+    template <typename BytesViewLike, typename CharT>
+    typename std::enable_if<ext_traits::is_bytes_view_like<BytesViewLike>::value,void>::type
+    print_bytes(const BytesViewLike& bytes, std::basic_ostream<CharT>& os)
+    {
+        std::basic_ostringstream<CharT> ss;
+        ss.flags(std::ios::hex);
+        ss.fill('0');
+
+        bool first = true;
+        for (auto b : bytes)
+        {
+            if (first)
+            {
+                first = false;
+            }
+            else 
+            {
+                ss << ' ';
+            }
+            ss << std::setw(2) << static_cast<int>(b);
+        }
+        os << ss.str();
+    }
 
     // basic_byte_string
     template <typename Allocator = std::allocator<uint8_t>>
@@ -786,7 +817,7 @@ namespace detail {
 
     using byte_string = basic_byte_string<std::allocator<uint8_t>>;
 
-    namespace extension_traits {
+    namespace ext_traits {
 
         template <typename T>
         struct is_basic_byte_string
@@ -798,7 +829,7 @@ namespace detail {
         : std::true_type
         {};
 
-    } // namespace extension_traits
+    } // namespace ext_traits
 
 } // namespace jsoncons
 

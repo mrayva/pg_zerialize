@@ -1,4 +1,4 @@
-/// Copyright 2013-2025 Daniel Parker
+/// Copyright 2013-2026 Daniel Parker
 // Distributed under the Boost license, Version 1.0.
 // (See accompanying file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 
@@ -42,12 +42,13 @@ namespace jsoncons {
         unexpected_rbracket,
         unexpected_rbrace,
         illegal_comment,
-        expected_continuation_byte,
+        bad_continuation_byte,
         over_long_utf8_sequence,
         illegal_codepoint,
         illegal_surrogate_value,
         unpaired_high_surrogate,
-        illegal_unicode_character
+        illegal_unicode_character,
+        unexpected_character
     };
 
     class json_error_category_impl
@@ -110,7 +111,7 @@ namespace jsoncons {
                     return "Unexpected right bracket ']'";
                 case json_errc::illegal_comment:
                     return "Illegal comment";
-                case json_errc::expected_continuation_byte:
+                case json_errc::bad_continuation_byte:
                     return "Expected continuation byte";
                 case json_errc::over_long_utf8_sequence:
                     return "Over long UTF-8 sequence";
@@ -122,21 +123,21 @@ namespace jsoncons {
                     return "Expected low surrogate following the high surrogate";
                 case json_errc::illegal_unicode_character:
                     return "Illegal unicode character";
+                case json_errc::unexpected_character:
+                    return "Unexpected character";
                 default:
                     return "Unknown JSON parser error";
                 }
         }
     };
 
-    inline
-    const std::error_category& json_error_category()
+    inline const std::error_category& json_error_category() noexcept
     {
       static json_error_category_impl instance;
       return instance;
     }
 
-    inline 
-    std::error_code make_error_code(json_errc result)
+    inline std::error_code make_error_code(json_errc result) noexcept
     {
         return std::error_code(static_cast<int>(result),json_error_category());
     }

@@ -1,4 +1,4 @@
-// Copyright 2013-2025 Daniel Parker
+// Copyright 2013-2026 Daniel Parker
 // Distributed under the Boost license, Version 1.0.
 // (See accompanying file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 
@@ -18,11 +18,12 @@
 #include <jsoncons/config/compiler_support.hpp>
 #include <jsoncons/json_exception.hpp>
 #include <jsoncons/json_parser.hpp>
+#include <jsoncons/json_type.hpp>
 #include <jsoncons/json_visitor.hpp>
-#include <jsoncons/ser_context.hpp>
+#include <jsoncons/semantic_tag.hpp>
+#include <jsoncons/ser_utils.hpp>
 #include <jsoncons/source.hpp>
 #include <jsoncons/source_adaptor.hpp>
-#include <jsoncons/tag_type.hpp>
 #include <jsoncons/utility/unicode_traits.hpp>
 
 namespace jsoncons {
@@ -58,42 +59,42 @@ namespace jsoncons {
 
     private:
 
-        void visit_flush() override
+        void visit_flush() final
         {
             other_visitor_.flush();
         }
 
-        JSONCONS_VISITOR_RETURN_TYPE visit_begin_object(semantic_tag tag, const ser_context& context, std::error_code& ec) override
+        JSONCONS_VISITOR_RETURN_TYPE visit_begin_object(semantic_tag tag, const ser_context& context, std::error_code& ec) final
         {
             other_visitor_.begin_object(tag, context, ec);
             JSONCONS_VISITOR_RETURN;
         }
 
-        JSONCONS_VISITOR_RETURN_TYPE visit_end_object(const ser_context& context, std::error_code& ec) override
+        JSONCONS_VISITOR_RETURN_TYPE visit_end_object(const ser_context& context, std::error_code& ec) final
         {
             other_visitor_.end_object(context, ec);
             JSONCONS_VISITOR_RETURN;
         }
 
-        JSONCONS_VISITOR_RETURN_TYPE visit_begin_array(semantic_tag tag, const ser_context& context, std::error_code& ec) override
+        JSONCONS_VISITOR_RETURN_TYPE visit_begin_array(semantic_tag tag, const ser_context& context, std::error_code& ec) final
         {
             other_visitor_.begin_array(tag, context, ec);
             JSONCONS_VISITOR_RETURN;
         }
 
-        JSONCONS_VISITOR_RETURN_TYPE visit_end_array(const ser_context& context, std::error_code& ec) override
+        JSONCONS_VISITOR_RETURN_TYPE visit_end_array(const ser_context& context, std::error_code& ec) final
         {
             other_visitor_.end_array(context, ec);
             JSONCONS_VISITOR_RETURN;
         }
 
-        JSONCONS_VISITOR_RETURN_TYPE visit_key(const string_view_type& name, const ser_context& context, std::error_code& ec) override
+        JSONCONS_VISITOR_RETURN_TYPE visit_key(const string_view_type& name, const ser_context& context, std::error_code& ec) final
         {
             std::basic_string<CharT> target;
             auto result = unicode_traits::convert(
                 name.data(), name.size(), target, 
-                unicode_traits::conv_flags::strict);
-            if (result.ec != unicode_traits::conv_errc())
+                unicode_traits::strict_flag::strict);
+            if (result.ec != unicode_traits::unicode_errc())
             {
                 JSONCONS_THROW(ser_error(result.ec,context.line(),context.column()));
             }
@@ -101,13 +102,13 @@ namespace jsoncons {
             JSONCONS_VISITOR_RETURN;
         }
 
-        JSONCONS_VISITOR_RETURN_TYPE visit_string(const string_view_type& value, semantic_tag tag, const ser_context& context, std::error_code& ec) override
+        JSONCONS_VISITOR_RETURN_TYPE visit_string(const string_view_type& value, semantic_tag tag, const ser_context& context, std::error_code& ec) final
         {
             std::basic_string<CharT> target;
             auto result = unicode_traits::convert(
                 value.data(), value.size(), target, 
-                unicode_traits::conv_flags::strict);
-            if (result.ec != unicode_traits::conv_errc())
+                unicode_traits::strict_flag::strict);
+            if (result.ec != unicode_traits::unicode_errc())
             {
                 ec = result.ec;
                 JSONCONS_VISITOR_RETURN;
@@ -119,7 +120,7 @@ namespace jsoncons {
         JSONCONS_VISITOR_RETURN_TYPE visit_int64(int64_t value, 
             semantic_tag tag, 
             const ser_context& context,
-            std::error_code& ec) override
+            std::error_code& ec) final
         {
             other_visitor_.int64_value(value, tag, context, ec);
             JSONCONS_VISITOR_RETURN;
@@ -128,7 +129,7 @@ namespace jsoncons {
         JSONCONS_VISITOR_RETURN_TYPE visit_uint64(uint64_t value, 
             semantic_tag tag, 
             const ser_context& context,
-            std::error_code& ec) override
+            std::error_code& ec) final
         {
             other_visitor_.uint64_value(value, tag, context, ec);
             JSONCONS_VISITOR_RETURN;
@@ -137,7 +138,7 @@ namespace jsoncons {
         JSONCONS_VISITOR_RETURN_TYPE visit_half(uint16_t value, 
             semantic_tag tag,
             const ser_context& context,
-            std::error_code& ec) override
+            std::error_code& ec) final
         {
             other_visitor_.half_value(value, tag, context, ec);
             JSONCONS_VISITOR_RETURN;
@@ -146,26 +147,26 @@ namespace jsoncons {
         JSONCONS_VISITOR_RETURN_TYPE visit_double(double value, 
             semantic_tag tag,
             const ser_context& context,
-            std::error_code& ec) override
+            std::error_code& ec) final
         {
             other_visitor_.double_value(value, tag, context, ec);
             JSONCONS_VISITOR_RETURN;
         }
 
-        JSONCONS_VISITOR_RETURN_TYPE visit_bool(bool value, semantic_tag tag, const ser_context& context, std::error_code& ec) override
+        JSONCONS_VISITOR_RETURN_TYPE visit_bool(bool value, semantic_tag tag, const ser_context& context, std::error_code& ec) final
         {
             other_visitor_.bool_value(value, tag, context, ec);
             JSONCONS_VISITOR_RETURN;
         }
 
-        JSONCONS_VISITOR_RETURN_TYPE visit_null(semantic_tag tag, const ser_context& context, std::error_code& ec) override
+        JSONCONS_VISITOR_RETURN_TYPE visit_null(semantic_tag tag, const ser_context& context, std::error_code& ec) final
         {
             other_visitor_.null_value(tag, context, ec);
             JSONCONS_VISITOR_RETURN;
         }
     };
 
-    template <typename CharT,typename Source=jsoncons::stream_source<CharT>,typename TempAllocator =std::allocator<char>>
+    template <typename CharT,typename Source=jsoncons::stream_source<CharT>,typename TempAlloc =std::allocator<char>>
     class basic_json_reader 
     {
     public:
@@ -173,88 +174,64 @@ namespace jsoncons {
         using source_type = Source;
         using string_view_type = jsoncons::basic_string_view<CharT>;
     private:
-        using char_allocator_type = typename std::allocator_traits<TempAllocator>:: template rebind_alloc<CharT>;
+        using char_allocator_type = typename std::allocator_traits<TempAlloc>:: template rebind_alloc<CharT>;
 
-        static constexpr size_t default_max_buffer_size = 16384;
+        static constexpr size_t default_max_chunk_size = 16384;
 
         json_source_adaptor<Source> source_;
         basic_default_json_visitor<CharT> default_visitor_;
         basic_json_visitor<CharT>& visitor_;
-        basic_json_parser<CharT,TempAllocator> parser_;
+        basic_json_parser<CharT,TempAlloc> parser_;
 
         // Noncopyable and nonmoveable
         basic_json_reader(const basic_json_reader&) = delete;
         basic_json_reader& operator=(const basic_json_reader&) = delete;
 
     public:
-        template <typename Sourceable>
-        explicit basic_json_reader(Sourceable&& source, const TempAllocator& temp_alloc = TempAllocator())
-            : basic_json_reader(std::forward<Sourceable>(source),
-                                default_visitor_,
-                                basic_json_decode_options<CharT>(),
-                                default_json_parsing(),
-                                temp_alloc)
-        {
-        }
 
         template <typename Sourceable>
         basic_json_reader(Sourceable&& source, 
-                          const basic_json_decode_options<CharT>& options, 
-                          const TempAllocator& temp_alloc = TempAllocator())
+            const basic_json_decode_options<CharT>& options = basic_json_decode_options<CharT>{}, 
+            const TempAlloc& temp_alloc = TempAlloc())
             : basic_json_reader(std::forward<Sourceable>(source),
                                 default_visitor_,
                                 options,
-                                options.err_handler(),
-                                temp_alloc)
-        {
-        }
-
-        template <typename Sourceable>
-        basic_json_reader(Sourceable&& source,
-                          std::function<bool(json_errc,const ser_context&)> err_handler, 
-                          const TempAllocator& temp_alloc = TempAllocator())
-            : basic_json_reader(std::forward<Sourceable>(source),
-                                default_visitor_,
-                                basic_json_decode_options<CharT>(),
-                                err_handler,
                                 temp_alloc)
         {
         }
 
         template <typename Sourceable>
         basic_json_reader(Sourceable&& source, 
-                          const basic_json_decode_options<CharT>& options,
-                          std::function<bool(json_errc,const ser_context&)> err_handler, 
-                          const TempAllocator& temp_alloc = TempAllocator())
-            : basic_json_reader(std::forward<Sourceable>(source),
-                                default_visitor_,
-                                options,
-                                err_handler,
-                                temp_alloc)
-        {
-        }
-
-        template <typename Sourceable>
-        basic_json_reader(Sourceable&& source, 
-                          basic_json_visitor<CharT>& visitor, 
-                          const TempAllocator& temp_alloc = TempAllocator())
+            basic_json_visitor<CharT>& visitor, 
+            const TempAlloc& temp_alloc = TempAlloc())
             : basic_json_reader(std::forward<Sourceable>(source),
                                 visitor,
                                 basic_json_decode_options<CharT>(),
-                                default_json_parsing(),
                                 temp_alloc)
         {
         }
 
         template <typename Sourceable>
         basic_json_reader(Sourceable&& source, 
-                          basic_json_visitor<CharT>& visitor,
-                          const basic_json_decode_options<CharT>& options, 
-                          const TempAllocator& temp_alloc = TempAllocator())
+            basic_json_visitor<CharT>& visitor,
+            const basic_json_decode_options<CharT>& options, 
+            const TempAlloc& temp_alloc = TempAlloc())
+        : source_(std::forward<Sourceable>(source)),
+          visitor_(visitor),
+          parser_(options, temp_alloc)
+        {
+        }
+
+#if !defined(JSONCONS_NO_DEPRECATED)
+        template <typename Sourceable>
+        basic_json_reader(Sourceable&& source, 
+            const basic_json_decode_options<CharT>& options,
+            std::function<bool(json_errc,const ser_context&)> err_handler, 
+            const TempAlloc& temp_alloc = TempAlloc())
             : basic_json_reader(std::forward<Sourceable>(source),
-                                visitor,
+                                default_visitor_,
                                 options,
-                                options.err_handler(),
+                                err_handler,
                                 temp_alloc)
         {
         }
@@ -263,7 +240,7 @@ namespace jsoncons {
         basic_json_reader(Sourceable&& source,
                           basic_json_visitor<CharT>& visitor,
                           std::function<bool(json_errc,const ser_context&)> err_handler, 
-                          const TempAllocator& temp_alloc = TempAllocator())
+                          const TempAlloc& temp_alloc = TempAlloc())
             : basic_json_reader(std::forward<Sourceable>(source),
                                 visitor,
                                 basic_json_decode_options<CharT>(),
@@ -277,13 +254,13 @@ namespace jsoncons {
                           basic_json_visitor<CharT>& visitor, 
                           const basic_json_decode_options<CharT>& options,
                           std::function<bool(json_errc,const ser_context&)> err_handler, 
-                          const TempAllocator& temp_alloc = TempAllocator())
+                          const TempAlloc& temp_alloc = TempAlloc())
            : source_(std::forward<Sourceable>(source)),
              visitor_(visitor),
              parser_(options,err_handler,temp_alloc)
         {
         }
-
+#endif
         void read_next()
         {
             std::error_code ec;
@@ -306,7 +283,7 @@ namespace jsoncons {
             {
                 if (parser_.source_exhausted())
                 {
-                    auto s = source_.read_buffer(ec);
+                    auto s = source_.read_chunk(ec);
                     if (JSONCONS_UNLIKELY(ec)) return;
                     if (s.size() > 0)
                     {
@@ -336,7 +313,7 @@ namespace jsoncons {
                 parser_.skip_whitespace();
                 if (parser_.source_exhausted())
                 {
-                    auto s = source_.read_buffer(ec);
+                    auto s = source_.read_chunk(ec);
                     if (JSONCONS_UNLIKELY(ec)) return;
                     if (s.size() > 0)
                     {
@@ -388,7 +365,7 @@ namespace jsoncons {
                 {
                     if (parser_.source_exhausted())
                     {
-                        auto s = source_.read_buffer(ec);
+                        auto s = source_.read_chunk(ec);
                         if (JSONCONS_UNLIKELY(ec)) return;
                         if (s.size() > 0)
                         {
@@ -426,12 +403,12 @@ namespace jsoncons {
         }
     };
 
-    using json_string_reader = basic_json_reader<char,string_source<char>>;
-    using wjson_string_reader = basic_json_reader<wchar_t,string_source<wchar_t>>;
+    using json_string_reader = basic_json_reader<char,chars_source<char>>;
+    using wjson_string_reader = basic_json_reader<wchar_t,chars_source<wchar_t>>;
     using json_stream_reader = basic_json_reader<char,stream_source<char>>;
     using wjson_stream_reader = basic_json_reader<wchar_t,stream_source<wchar_t>>;
 
-}
+} // namespace jsoncons
 
-#endif
+#endif // JSONCONS_JSON_READER_HPP
 

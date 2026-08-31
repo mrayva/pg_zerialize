@@ -1,4 +1,4 @@
-// Copyright 2013-2025 Daniel Parker
+// Copyright 2013-2026 Daniel Parker
 // Distributed under the Boost license, Version 1.0.
 // (See accompanying file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 
@@ -15,7 +15,7 @@
 #include <vector>
 
 #include <jsoncons/config/jsoncons_config.hpp>
-#include <jsoncons/utility/extension_traits.hpp>
+#include <jsoncons/utility/more_type_traits.hpp>
 
 namespace jsoncons { 
 
@@ -84,6 +84,24 @@ namespace jsoncons {
             }
         }
 
+        void append(std::size_t count, const CharT ch)
+        {
+            if (count <= std::size_t(end_buffer_ - p_))
+            {
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    *p_++ = ch;
+                }
+            }
+            else
+            {
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    push_back(ch);
+                }
+            }
+        }
+
         void push_back(CharT ch)
         {
             if (p_ < end_buffer_)
@@ -94,7 +112,7 @@ namespace jsoncons {
             {
                 stream_ptr_->write(begin_buffer_, buffer_length());
                 p_ = begin_buffer_;
-                push_back(ch);
+                *p_++ = ch;
             }
         }
     private:
@@ -175,6 +193,24 @@ namespace jsoncons {
             }
         }
 
+        void append(std::size_t count, uint8_t ch)
+        {
+            if (count <= std::size_t(end_buffer_ - p_))
+            {
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    *p_++ = ch;
+                }
+            }
+            else
+            {
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    push_back(ch);
+                }
+            }
+        }
+
         void push_back(uint8_t ch)
         {
             if (p_ < end_buffer_)
@@ -185,7 +221,7 @@ namespace jsoncons {
             {
                 stream_ptr_->write((char*)begin_buffer_, buffer_length());
                 p_ = begin_buffer_;
-                push_back(ch);
+                *p_++ = ch;
             }
         }
     private:
@@ -239,7 +275,12 @@ namespace jsoncons {
 
         void append(const value_type* s, std::size_t length)
         {
-            buf_ptr->insert(buf_ptr->end(), s, s+length);
+            buf_ptr->append(s, length);
+        }
+
+        void append(std::size_t count, value_type ch)
+        {
+            buf_ptr->append(count, ch);
         }
 
         void push_back(value_type ch)
@@ -256,7 +297,7 @@ namespace jsoncons {
     };
 
     template <typename Container>
-    class bytes_sink<Container,typename std::enable_if<extension_traits::is_back_insertable_byte_container<Container>::value>::type> 
+    class bytes_sink<Container,typename std::enable_if<ext_traits::is_back_insertable_byte_container<Container>::value>::type> 
     {
     public:
         using container_type = Container;
@@ -284,21 +325,51 @@ namespace jsoncons {
         {
         }
 
+        void append(const uint8_t* s, std::size_t length)
+        {
+            append_impl(*buf_ptr, s, length, 0);
+        }
+
         void push_back(uint8_t ch)
         {
             buf_ptr->push_back(static_cast<value_type>(ch));
         }
 
-        // Bulk counterpart to push_back() above - callers copying a
-        // contiguous range (e.g. bson_encoder's final buffer_-to-sink_
-        // copy) had no choice but a push_back()-per-byte loop without
-        // this, which is real, measured overhead at scale (confirmed via
-        // profiling zerialize's BSON writer, which uses this sink):
-        // std::vector<uint8_t>::emplace_back() alone was 56% of total
-        // BSON encode time.
-        void append(const uint8_t* s, std::size_t length)
+    private:
+        template <typename C>
+        static auto append_impl(C& c, const uint8_t* s, std::size_t length, int)
+            -> decltype(c.append(s, length), void())
         {
-            buf_ptr->insert(buf_ptr->end(), s, s + length);
+            c.append(s, length);
+        }
+
+        template <typename C>
+        static auto append_impl(C& c, const uint8_t* s, std::size_t length, long)
+            -> decltype(c.insert(c.end(), s, s + length), void())
+        {
+            c.insert(c.end(), s, s + length);
+        }
+
+        template <typename C>
+        static void append_impl(C& c, const uint8_t* s, std::size_t length, ...)
+        {
+            reserve(c, length, 0);
+            for (std::size_t i = 0; i < length; ++i)
+            {
+                c.push_back(static_cast<typename C::value_type>(s[i]));
+            }
+        }
+
+        template <typename C>
+        static auto reserve(C& c, std::size_t length, int)
+            -> decltype(c.reserve(c.size() + length), void())
+        {
+            c.reserve(c.size() + length);
+        }
+
+        template <typename C>
+        static void reserve(C&, std::size_t, ...)
+        {
         }
     };
 

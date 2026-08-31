@@ -1,4 +1,4 @@
-// Copyright 2013-2025 Daniel Parker
+// Copyright 2013-2026 Daniel Parker
 // Distributed under the Boost license, Version 1.0.
 // (See accompanying file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 
@@ -26,9 +26,10 @@
 
 #include <jsoncons/config/compiler_support.hpp>
 #include <jsoncons/config/jsoncons_config.hpp>
-#include <jsoncons/utility/extension_traits.hpp>
+#include <jsoncons/utility/more_type_traits.hpp>
 
-namespace jsoncons { namespace unicode_traits {
+namespace jsoncons { 
+namespace unicode_traits {
 
     enum class encoding_kind {undetected,utf8,utf16le,utf16be,utf32le,utf32be};
 
@@ -60,14 +61,14 @@ namespace jsoncons { namespace unicode_traits {
     };
 
     template <typename CharT>
-    typename std::enable_if<extension_traits::is_char8<CharT>::value,detect_encoding_result<CharT>>::type
+    typename std::enable_if<ext_traits::is_char8<CharT>::value,detect_encoding_result<CharT>>::type
     detect_encoding_from_bom(const CharT* data, std::size_t length)
     {
-        const uint8_t bom_utf8[] = {0xef,0xbb,0xbf}; 
-        const uint8_t bom_utf16le[] = {0xff,0xfe}; 
-        const uint8_t bom_utf16be[] = {0xfe,0xff}; 
-        const uint8_t bom_utf32le[] = {0xff,0xfe,0x00,0x00}; 
-        const uint8_t bom_utf32be[] = {0x00,0x00,0xfe,0xff}; 
+        static constexpr uint8_t bom_utf8[] = {0xef,0xbb,0xbf}; 
+        static constexpr uint8_t bom_utf16le[] = {0xff,0xfe}; 
+        static constexpr uint8_t bom_utf16be[] = {0xfe,0xff}; 
+        static constexpr uint8_t bom_utf32le[] = {0xff,0xfe,0x00,0x00}; 
+        static constexpr uint8_t bom_utf32be[] = {0x00,0x00,0xfe,0xff}; 
 
         if (length >= 4 && !memcmp(data,bom_utf32le,4))
         {
@@ -96,14 +97,14 @@ namespace jsoncons { namespace unicode_traits {
     }
 
     template <typename CharT>
-    typename std::enable_if<extension_traits::is_char16<CharT>::value || extension_traits::is_char32<CharT>::value,detect_encoding_result<CharT>>::type
+    typename std::enable_if<ext_traits::is_char16<CharT>::value || ext_traits::is_char32<CharT>::value,detect_encoding_result<CharT>>::type
     detect_encoding_from_bom(const CharT* data, std::size_t)
     {
         return detect_encoding_result<CharT>{data,encoding_kind::undetected};
     }
 
     template <typename CharT>
-    typename std::enable_if<extension_traits::is_char8<CharT>::value,detect_encoding_result<CharT>>::type
+    typename std::enable_if<ext_traits::is_char8<CharT>::value,detect_encoding_result<CharT>>::type
     detect_json_encoding(const CharT* data, std::size_t length)
     {
         detect_encoding_result<CharT> r = detect_encoding_from_bom(data,length);
@@ -138,7 +139,7 @@ namespace jsoncons { namespace unicode_traits {
     }
 
     template <typename CharT>
-    typename std::enable_if<extension_traits::is_char16<CharT>::value || extension_traits::is_char32<CharT>::value,detect_encoding_result<CharT>>::type
+    typename std::enable_if<ext_traits::is_char16<CharT>::value || ext_traits::is_char32<CharT>::value,detect_encoding_result<CharT>>::type
     detect_json_encoding(const CharT* data, std::size_t)
     {
         return detect_encoding_result<CharT>{data,encoding_kind::undetected};
@@ -148,9 +149,11 @@ namespace jsoncons { namespace unicode_traits {
      * Magic values subtracted from a buffer value during UTF8 conversion.
      * This table contains as many values as there might be trailing bytes
      * in a UTF-8 sequence. Source: ConvertUTF.c
+     *
+     * Seventh element added to satisfy GCC 16; see issue #712
      */
-    const uint32_t offsets_from_utf8[6] = { 0x00000000UL, 0x00003080UL, 0x000E2080UL, 
-                  0x03C82080UL, 0xFA082080UL, 0x82082080UL };
+    JSONCONS_INLINE_CONSTEXPR uint32_t offsets_from_utf8[7] = { 0x00000000UL, 0x00003080UL, 0x000E2080UL,
+                  0x03C82080UL, 0xFA082080UL, 0x82082080UL, 0x00000000UL };
 
     /*
      * Once the bits are split out into bytes of UTF-8, this is a mask OR-ed
@@ -159,7 +162,7 @@ namespace jsoncons { namespace unicode_traits {
      * (I.e., one byte sequence, two byte... etc.). Remember that sequencs
      * for *legal* UTF-8 will be 4 or fewer bytes total. Source: ConvertUTF.c
      */
-    const uint8_t first_byte_mark[7] = { 0x00, 0x00, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC };
+    JSONCONS_INLINE_CONSTEXPR uint8_t first_byte_mark[7] = { 0x00, 0x00, 0xC0, 0xE0, 0xF0, 0xF8, 0xFC };
 
     /*
      * Index into the table below with the first byte of a UTF-8 sequence to
@@ -168,7 +171,7 @@ namespace jsoncons { namespace unicode_traits {
      * left as-is for anyone who may want to do such conversion, which was
      * allowed in earlier algorithms. Source: ConvertUTF.c
      */
-    const uint8_t trailing_bytes_for_utf8[256] = {
+    JSONCONS_INLINE_CONSTEXPR uint8_t trailing_bytes_for_utf8[256] = {
         0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
         0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
         0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
@@ -180,20 +183,20 @@ namespace jsoncons { namespace unicode_traits {
     };
 
     // Some fundamental constants.  Source: ConvertUTF.h 
-    const uint32_t replacement_char = 0x0000FFFD;
-    const uint32_t max_bmp = 0x0000FFFF;
-    const uint32_t max_utf16 = 0x0010FFFF;
-    const uint32_t max_utf32 = 0x7FFFFFFF;
-    const uint32_t max_legal_utf32 = 0x0010FFFF;
+    JSONCONS_INLINE_CONSTEXPR uint32_t replacement_char = 0x0000FFFD;
+    JSONCONS_INLINE_CONSTEXPR uint32_t max_bmp = 0x0000FFFF;
+    JSONCONS_INLINE_CONSTEXPR uint32_t max_utf16 = 0x0010FFFF;
+    JSONCONS_INLINE_CONSTEXPR uint32_t max_utf32 = 0x7FFFFFFF;
+    JSONCONS_INLINE_CONSTEXPR uint32_t max_legal_utf32 = 0x0010FFFF;
 
-    const int half_shift  = 10; // used for shifting by 10 bits
-    const uint32_t half_base = 0x0010000UL;
-    const uint32_t half_mask = 0x3FFUL;
+    JSONCONS_INLINE_CONSTEXPR int half_shift  = 10; // used for shifting by 10 bits
+    JSONCONS_INLINE_CONSTEXPR uint32_t half_base = 0x0010000UL;
+    JSONCONS_INLINE_CONSTEXPR uint32_t half_mask = 0x3FFUL;
 
-    const uint16_t sur_high_start = 0xD800;
-    const uint16_t sur_high_end = 0xDBFF;
-    const uint16_t sur_low_start = 0xDC00;
-    const uint16_t sur_low_end = 0xDFFF;
+    JSONCONS_INLINE_CONSTEXPR uint16_t sur_high_start = 0xD800;
+    JSONCONS_INLINE_CONSTEXPR uint16_t sur_high_end = 0xDBFF;
+    JSONCONS_INLINE_CONSTEXPR uint16_t sur_low_start = 0xDC00;
+    JSONCONS_INLINE_CONSTEXPR uint16_t sur_low_end = 0xDFFF;
 
     inline
     static bool is_continuation_byte(unsigned char ch)
@@ -219,19 +222,19 @@ namespace jsoncons { namespace unicode_traits {
         return (ch >= sur_high_start && ch <= sur_low_end);
     }
 
-    enum class conv_flags 
+    enum class strict_flag 
     {
         strict = 0,
         lenient
     };
 
-    // conv_errc
+    // unicode_errc
 
-    enum class conv_errc 
+    enum class unicode_errc 
     {
         success = 0,
         over_long_utf8_sequence = 1, // over long utf8 sequence
-        expected_continuation_byte,  // expected continuation byte    
+        bad_continuation_byte,       // expected continuation byte    
         unpaired_high_surrogate,     // unpaired high surrogate UTF-16
         illegal_surrogate_value,     // UTF-16 surrogate values are illegal in UTF-32
         source_exhausted,            // partial character in source, but hit end
@@ -248,19 +251,19 @@ namespace jsoncons { namespace unicode_traits {
         }
         virtual std::string message(int ev) const
         {
-            switch (static_cast<conv_errc>(ev))
+            switch (static_cast<unicode_errc>(ev))
             {
-            case conv_errc::over_long_utf8_sequence:
+            case unicode_errc::over_long_utf8_sequence:
                 return "Over long utf8 sequence";
-            case conv_errc::expected_continuation_byte:
+            case unicode_errc::bad_continuation_byte:
                 return "Expected continuation byte";
-            case conv_errc::unpaired_high_surrogate:
+            case unicode_errc::unpaired_high_surrogate:
                 return "Unpaired high surrogate UTF-16";
-            case conv_errc::illegal_surrogate_value:
+            case unicode_errc::illegal_surrogate_value:
                 return "UTF-16 surrogate values are illegal in UTF-32";
-            case conv_errc::source_exhausted:
+            case unicode_errc::source_exhausted:
                 return "Partial character in source, but hit end";
-            case conv_errc::source_illegal:
+            case unicode_errc::source_illegal:
                 return "Source sequence is illegal/malformed";
             default:
                 return "";
@@ -270,14 +273,14 @@ namespace jsoncons { namespace unicode_traits {
     };
 
     inline
-    const std::error_category& unicode_traits_error_category()
+    const std::error_category& unicode_traits_error_category() noexcept
     {
       static Unicode_traits_error_category_impl_ instance;
       return instance;
     }
 
     inline 
-    std::error_code make_error_code(conv_errc result)
+    std::error_code make_error_code(unicode_errc result) noexcept
     {
         return std::error_code(static_cast<int>(result),unicode_traits_error_category());
     }
@@ -287,56 +290,58 @@ namespace jsoncons { namespace unicode_traits {
 
 namespace std {
     template<>
-    struct is_error_code_enum<jsoncons::unicode_traits::conv_errc> : public true_type
+    struct is_error_code_enum<jsoncons::unicode_traits::unicode_errc> : public true_type
     {
     };
 } // namespace std
 
-namespace jsoncons { namespace unicode_traits {
+namespace jsoncons { 
+namespace unicode_traits {
 
     // utf8
 
-    template <typename CharT>
-    typename std::enable_if<extension_traits::is_char8<CharT>::value, conv_errc>::type
-    is_legal_utf8(const CharT* first, std::size_t length) 
+    inline
+    unicode_errc is_legal_utf8(const uint8_t* bytes, std::size_t length) noexcept
     {
-        uint8_t a;
-        const CharT* srcptr = first+length;
+        const uint8_t* it = reinterpret_cast<const uint8_t*>(bytes);
+        const uint8_t* end = it+length;
+
+        uint8_t byte;
         switch (length) {
         default:
-            return conv_errc::over_long_utf8_sequence;
+            return unicode_errc::over_long_utf8_sequence;
         case 4:
-            if (((a = (*--srcptr))& 0xC0) != 0x80)
-                return conv_errc::expected_continuation_byte;
+            if (((byte = (*--end))& 0xC0) != 0x80)
+                return unicode_errc::bad_continuation_byte;
             JSONCONS_FALLTHROUGH;
         case 3:
-            if (((a = (*--srcptr))& 0xC0) != 0x80)
-                return conv_errc::expected_continuation_byte;
+            if (((byte = (*--end))& 0xC0) != 0x80)
+                return unicode_errc::bad_continuation_byte;
             JSONCONS_FALLTHROUGH;
         case 2:
-            if (((a = (*--srcptr))& 0xC0) != 0x80)
-                return conv_errc::expected_continuation_byte;
+            if (((byte = (*--end))& 0xC0) != 0x80)
+                return unicode_errc::bad_continuation_byte;
 
-            switch (static_cast<uint8_t>(*first)) 
+            switch (*it) 
             {
                 // no fall-through in this inner switch
-                case 0xE0: if (a < 0xA0) return conv_errc::source_illegal; break;
-                case 0xED: if (a > 0x9F) return conv_errc::source_illegal; break;
-                case 0xF0: if (a < 0x90) return conv_errc::source_illegal; break;
-                case 0xF4: if (a > 0x8F) return conv_errc::source_illegal; break;
-                default:   if (a < 0x80) return conv_errc::source_illegal;
+                case 0xE0: if (byte < 0xA0) return unicode_errc::source_illegal; break;
+                case 0xED: if (byte > 0x9F) return unicode_errc::source_illegal; break;
+                case 0xF0: if (byte < 0x90) return unicode_errc::source_illegal; break;
+                case 0xF4: if (byte > 0x8F) return unicode_errc::source_illegal; break;
+                default:   if (byte < 0x80) return unicode_errc::source_illegal;
             }
 
             JSONCONS_FALLTHROUGH;
         case 1:
-            if (static_cast<uint8_t>(*first) >= 0x80 && static_cast<uint8_t>(*first) < 0xC2)
-                return conv_errc::source_illegal;
+            if (*it >= 0x80 && *it < 0xC2)
+                return unicode_errc::source_illegal;
             break;
         }
-        if (static_cast<uint8_t>(*first) > 0xF4) 
-            return conv_errc::source_illegal;
+        if (*it > 0xF4) 
+            return unicode_errc::source_illegal;
 
-        return conv_errc();
+        return unicode_errc();
     }
 
     template <typename...> using void_t = void;
@@ -367,64 +372,67 @@ namespace jsoncons { namespace unicode_traits {
     // convert
 
     template <typename CharT>
-    struct convert_result
+    struct unicode_result
     {
         const CharT* ptr;
-        conv_errc ec;
+        unicode_errc ec;
     };
 
     // to_codepoint
 
     template <typename CharT,typename CodepointT>
-    typename std::enable_if<extension_traits::is_char8<CharT>::value && extension_traits::is_char32<CodepointT>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char8<CharT>::value && ext_traits::is_char32<CodepointT>::value,
+                            unicode_result<CharT>>::type 
     to_codepoint(const CharT* first, const CharT* last, 
                  CodepointT& ch, 
-                 conv_flags flags = conv_flags::strict) noexcept
+                 strict_flag flags = strict_flag::strict) noexcept
     {
-        ch = 0;
-        if (first >= last)
-        {
-            return convert_result<CharT>{first, conv_errc::source_exhausted};
-        }
-        conv_errc  result = conv_errc();
+        const uint8_t* it = reinterpret_cast<const uint8_t*>(first);
+        const uint8_t* end = reinterpret_cast<const uint8_t*>(last);
 
-        unsigned short extra_bytes_to_read = trailing_bytes_for_utf8[static_cast<uint8_t>(*first)];
-        if (extra_bytes_to_read >= last - first) 
+        ch = 0;
+        if (it >= end)
         {
-            result = conv_errc::source_exhausted; 
-            return convert_result<CharT>{first, result};
+            return unicode_result<CharT>{reinterpret_cast<const CharT*>(it), unicode_errc::source_exhausted};
+        }
+        unicode_errc  result{};
+
+        uint16_t extra_bytes_to_read = trailing_bytes_for_utf8[*it];
+        if (extra_bytes_to_read >= end - it) 
+        {
+            result = unicode_errc::source_exhausted; 
+            return unicode_result<CharT>{reinterpret_cast<const CharT*>(it), result};
         }
         // Do this check whether lenient or strict 
-        if ((result=is_legal_utf8(first, extra_bytes_to_read+1)) != conv_errc()) 
+        if ((result=is_legal_utf8(it, extra_bytes_to_read+1)) != unicode_errc()) 
         {
-            return convert_result<CharT>{first, result};
+            return unicode_result<CharT>{reinterpret_cast<const CharT*>(it), result};
         }
         // The cases all fall through. See "Note A" below.
         switch (extra_bytes_to_read) 
         {
             case 5: 
-                ch += static_cast<uint8_t>(*first++); 
+                ch += *it++; 
                 ch <<= 6;
                 JSONCONS_FALLTHROUGH;
             case 4: 
-                ch += static_cast<uint8_t>(*first++); 
+                ch += *it++; 
                 ch <<= 6;
                 JSONCONS_FALLTHROUGH;
             case 3: 
-                ch += static_cast<uint8_t>(*first++); 
+                ch += *it++; 
                 ch <<= 6;
                 JSONCONS_FALLTHROUGH;
             case 2: 
-                ch += static_cast<uint8_t>(*first++); 
+                ch += *it++; 
                 ch <<= 6;
                 JSONCONS_FALLTHROUGH;
             case 1: 
-                ch += static_cast<uint8_t>(*first++); 
+                ch += *it++; 
                 ch <<= 6;
                 JSONCONS_FALLTHROUGH;
             case 0: 
-                ch += static_cast<uint8_t>(*first++);
+                ch += *it++;
                 break;
         }
         ch -= offsets_from_utf8[extra_bytes_to_read];
@@ -436,11 +444,11 @@ namespace jsoncons { namespace unicode_traits {
              */
             if (is_surrogate(ch) ) 
             {
-                if (flags == conv_flags::strict) 
+                if (flags == strict_flag::strict) 
                 {
-                    first -= (extra_bytes_to_read+1); // return to the illegal value itself
-                    result = conv_errc::source_illegal;
-                    return convert_result<CharT>{first, result};
+                    it -= (extra_bytes_to_read+1); // return to the illegal value itself
+                    result = unicode_errc::source_illegal;
+                    return unicode_result<CharT>{reinterpret_cast<const CharT*>(it), result};
                 } 
                 else
                 {
@@ -450,26 +458,26 @@ namespace jsoncons { namespace unicode_traits {
         } 
         else // i.e., ch > max_legal_utf32
         { 
-            result = conv_errc::source_illegal;
+            result = unicode_errc::source_illegal;
             ch = replacement_char;
         }
 
-        return convert_result<CharT>{first,result} ;
+        return unicode_result<CharT>{reinterpret_cast<const CharT*>(it),result} ;
     }
 
     template <typename CharT,typename CodepointT>
-    typename std::enable_if<extension_traits::is_char16<CharT>::value && extension_traits::is_char32<CodepointT>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char16<CharT>::value && ext_traits::is_char32<CodepointT>::value,
+                            unicode_result<CharT>>::type 
     to_codepoint(const CharT* first, const CharT* last, 
                  CodepointT& ch, 
-                 conv_flags flags = conv_flags::strict) noexcept
+                 strict_flag flags = strict_flag::strict) noexcept
     {
         ch = 0;
         if (first >= last)
         {
-            return convert_result<CharT>{first, conv_errc::source_exhausted};
+            return unicode_result<CharT>{first, unicode_errc::source_exhausted};
         }
-        conv_errc  result = conv_errc();
+        unicode_errc  result{};
 
         ch = *first++;
         // If we have a surrogate pair, convert to UTF32 first. 
@@ -486,126 +494,130 @@ namespace jsoncons { namespace unicode_traits {
                         + (ch2 - sur_low_start) + half_base;
                     ++first;
                 } 
-                else if (flags == conv_flags::strict) // ptr's an unpaired high surrogate 
+                else if (flags == strict_flag::strict) // ptr's an unpaired high surrogate 
                 { 
                     --first; /* return to the illegal value itself */
-                    result = conv_errc::source_illegal;
-                    return convert_result<CharT>{first, result};
+                    result = unicode_errc::source_illegal;
+                    return unicode_result<CharT>{first, result};
                 }
             } 
             else 
             { /* We don't have the 16 bits following the high surrogate. */
                 --first; /* return to the high surrogate */
-                result = conv_errc::source_exhausted;
-                return convert_result<CharT>{first, result};
+                result = unicode_errc::source_exhausted;
+                return unicode_result<CharT>{first, result};
             }
-        } else if (flags == conv_flags::strict) {
+        } else if (flags == strict_flag::strict) {
             /* UTF-16 surrogate values are illegal in UTF-32 */
             if (is_low_surrogate(ch) ) 
             {
                 --first; /* return to the illegal value itself */
-                result = conv_errc::source_illegal;
-                return convert_result<CharT>{first, result};
+                result = unicode_errc::source_illegal;
+                return unicode_result<CharT>{first, result};
             }
         }
         
-        return convert_result<CharT>{first,result} ;
+        return unicode_result<CharT>{first,result} ;
     }
 
     template <typename CharT,typename CodepointT>
-    typename std::enable_if<extension_traits::is_char32<CharT>::value && extension_traits::is_char32<CodepointT>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char32<CharT>::value && ext_traits::is_char32<CodepointT>::value,
+                            unicode_result<CharT>>::type 
     to_codepoint(const CharT* first, const CharT* last, 
                  CodepointT& ch, 
-                 conv_flags flags = conv_flags::strict) noexcept
+                 strict_flag flags = strict_flag::strict) noexcept
     {
         ch = 0;
         if (first >= last)
         {
-            return convert_result<CharT>{first, conv_errc::source_exhausted};
+            return unicode_result<CharT>{first, unicode_errc::source_exhausted};
         }
-        conv_errc  result = conv_errc();
+        unicode_errc  result{};
 
         ch = *first++;
-        if (flags == conv_flags::strict ) 
+        if (flags == strict_flag::strict ) 
         {
             /* UTF-16 surrogate values are illegal in UTF-32 */
             if (is_surrogate(ch)) 
             {
                 --first; /* return to the illegal value itself */
-                result = conv_errc::illegal_surrogate_value;
-                return convert_result<CharT>{first,result} ;
+                result = unicode_errc::illegal_surrogate_value;
+                return unicode_result<CharT>{first,result} ;
             }
         }
         if (!(ch <= max_legal_utf32))
         {
             ch = replacement_char;
-            result = conv_errc::source_illegal;
+            result = unicode_errc::source_illegal;
         }
 
-        return convert_result<CharT>{first,result} ;
+        return unicode_result<CharT>{first,result} ;
     }
 
     // convert
 
     template <typename CharT,typename Container>
-    typename std::enable_if<extension_traits::is_char8<CharT>::value
-                            && extension_traits::is_back_insertable<Container>::value
-                            && extension_traits::is_char8<typename Container::value_type>::value,
-                            convert_result<CharT>>::type 
-    convert(const CharT* data, std::size_t length, Container& target, conv_flags flags=conv_flags::strict) 
+    typename std::enable_if<ext_traits::is_char8<CharT>::value
+                            && ext_traits::is_back_insertable<Container>::value
+                            && ext_traits::is_char8<typename Container::value_type>::value,
+                            unicode_result<CharT>>::type 
+    convert(const CharT* data, std::size_t length, Container& target, strict_flag flags=strict_flag::strict) 
     {
         (void)flags;
 
-        conv_errc  result = conv_errc();
-        const CharT* last = data + length;
-        while (data != last) 
+        const uint8_t* it = reinterpret_cast<const uint8_t*>(data);
+        const uint8_t* end = it + length;
+
+        unicode_errc  result{};
+        while (it != end) 
         {
-            std::size_t len = trailing_bytes_for_utf8[static_cast<uint8_t>(*data)] + 1;
-            if (len > (std::size_t)(last - data))
+            std::size_t len = trailing_bytes_for_utf8[*it] + 1;
+            if (len > (std::size_t)(end - it))
             {
-                return convert_result<CharT>{data, conv_errc::source_exhausted};
+                return unicode_result<CharT>{reinterpret_cast<const CharT*>(it), unicode_errc::source_exhausted};
             }
-            if ((result=is_legal_utf8(data, len)) != conv_errc())
+            if ((result=is_legal_utf8(it, len)) != unicode_errc())
             {
-                return convert_result<CharT>{data,result};
+                return unicode_result<CharT>{reinterpret_cast<const CharT*>(it),result};
             }
 
             switch (len) {
-                case 4: target.push_back(static_cast<uint8_t>(*data++));
+                case 4: target.push_back(*it++);
                     JSONCONS_FALLTHROUGH;
-                case 3: target.push_back(static_cast<uint8_t>(*data++));
+                case 3: target.push_back(*it++);
                     JSONCONS_FALLTHROUGH;
-                case 2: target.push_back(static_cast<uint8_t>(*data++));
+                case 2: target.push_back(*it++);
                     JSONCONS_FALLTHROUGH;
-                case 1: target.push_back(static_cast<uint8_t>(*data++));
+                case 1: target.push_back(*it++);
             }
         }
-        return convert_result<CharT>{data,result} ;
+        return unicode_result<CharT>{reinterpret_cast<const CharT*>(it),result};
     }
 
     template <typename CharT,typename Container>
-    typename std::enable_if<extension_traits::is_char8<CharT>::value
-                            && extension_traits::is_back_insertable<Container>::value
-                            && extension_traits::is_char16<typename Container::value_type>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char8<CharT>::value
+                            && ext_traits::is_back_insertable<Container>::value
+                            && ext_traits::is_char16<typename Container::value_type>::value,
+                            unicode_result<CharT>>::type 
     convert(const CharT* data, std::size_t length, 
             Container& target, 
-            conv_flags flags = conv_flags::strict) 
+            strict_flag flags = strict_flag::strict) 
     {
-        conv_errc  result = conv_errc();
+        unicode_errc  result{};
 
-        const CharT* last = data + length;
-        while (data != last) 
+        const uint8_t* it = reinterpret_cast<const uint8_t*>(data);
+        const uint8_t* end = it + length;
+
+        while (it != end) 
         {
-            unsigned short extra_bytes_to_read = trailing_bytes_for_utf8[static_cast<uint8_t>(*data)];
-            if (extra_bytes_to_read >= last - data) 
+            uint16_t extra_bytes_to_read = trailing_bytes_for_utf8[*it];
+            if (extra_bytes_to_read >= end - it) 
             {
-                result = conv_errc::source_exhausted; 
+                result = unicode_errc::source_exhausted; 
                 break;
             }
             /* Do this check whether lenient or strict */
-            if ((result=is_legal_utf8(data, extra_bytes_to_read+1)) != conv_errc())
+            if ((result=is_legal_utf8(it, extra_bytes_to_read+1)) != unicode_errc())
             {
                 break;
             }
@@ -614,17 +626,17 @@ namespace jsoncons { namespace unicode_traits {
              */
             uint32_t ch = 0;
             switch (extra_bytes_to_read) {
-                case 5: ch += static_cast<uint8_t>(*data++); ch <<= 6; /* remember, illegal UTF-8 */
+                case 5: ch += *it++; ch <<= 6; /* remember, illegal UTF-8 */
                     JSONCONS_FALLTHROUGH;
-                case 4: ch += static_cast<uint8_t>(*data++); ch <<= 6; /* remember, illegal UTF-8 */
+                case 4: ch += *it++; ch <<= 6; /* remember, illegal UTF-8 */
                     JSONCONS_FALLTHROUGH;
-                case 3: ch += static_cast<uint8_t>(*data++); ch <<= 6;
+                case 3: ch += *it++; ch <<= 6;
                     JSONCONS_FALLTHROUGH;
-                case 2: ch += static_cast<uint8_t>(*data++); ch <<= 6;
+                case 2: ch += *it++; ch <<= 6;
                     JSONCONS_FALLTHROUGH;
-                case 1: ch += static_cast<uint8_t>(*data++); ch <<= 6;
+                case 1: ch += *it++; ch <<= 6;
                     JSONCONS_FALLTHROUGH;
-                case 0: ch += static_cast<uint8_t>(*data++);
+                case 0: ch += *it++;
                     break;
             }
             ch -= offsets_from_utf8[extra_bytes_to_read];
@@ -633,9 +645,9 @@ namespace jsoncons { namespace unicode_traits {
                 /* UTF-16 surrogate values are illegal in UTF-32 */
                 if (is_surrogate(ch) ) 
                 {
-                    if (flags == conv_flags::strict) {
-                        data -= (extra_bytes_to_read+1); /* return to the illegal value itself */
-                        result = conv_errc::source_illegal;
+                    if (flags == strict_flag::strict) {
+                        it -= (extra_bytes_to_read+1); /* return to the illegal value itself */
+                        result = unicode_errc::source_illegal;
                         break;
                     } else {
                         target.push_back(replacement_char);
@@ -644,9 +656,9 @@ namespace jsoncons { namespace unicode_traits {
                     target.push_back((uint16_t)ch); /* normal case */
                 }
             } else if (ch > max_utf16) {
-                if (flags == conv_flags::strict) {
-                    result = conv_errc::source_illegal;
-                    data -= (extra_bytes_to_read+1); /* return to the start */
+                if (flags == strict_flag::strict) {
+                    result = unicode_errc::source_illegal;
+                    it -= (extra_bytes_to_read+1); /* return to the start */
                     break; /* Bail out; shouldn't continue */
                 } else {
                     target.push_back(replacement_char);
@@ -658,32 +670,34 @@ namespace jsoncons { namespace unicode_traits {
                 target.push_back((uint16_t)((ch & half_mask) + sur_low_start));
             }
         }
-        return convert_result<CharT>{data,result} ;
+        return unicode_result<CharT>{reinterpret_cast<const CharT*>(it),result} ;
     }
 
     template <typename CharT,typename Container>
-    typename std::enable_if<extension_traits::is_char8<CharT>::value                            
-                            && extension_traits::is_back_insertable<Container>::value
-                            && extension_traits::is_char32<typename Container::value_type>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char8<CharT>::value                            
+                            && ext_traits::is_back_insertable<Container>::value
+                            && ext_traits::is_char32<typename Container::value_type>::value,
+                            unicode_result<CharT>>::type 
     convert(const CharT* data, std::size_t length, 
             Container& target, 
-            conv_flags flags = conv_flags::strict) 
+            strict_flag flags = strict_flag::strict) 
     {
-        conv_errc  result = conv_errc();
+        const uint8_t* it = reinterpret_cast<const uint8_t*>(data);
+        const uint8_t* end = it + length;
 
-        const CharT* last = data + length;
-        while (data < last) 
+        unicode_errc  result{};
+
+        while (it < end) 
         {
             uint32_t ch = 0;
-            unsigned short extra_bytes_to_read = trailing_bytes_for_utf8[static_cast<uint8_t>(*data)];
-            if (extra_bytes_to_read >= last - data) 
+            uint16_t extra_bytes_to_read = trailing_bytes_for_utf8[*it];
+            if (extra_bytes_to_read >= end - it) 
             {
-                result = conv_errc::source_exhausted; 
+                result = unicode_errc::source_exhausted; 
                 break;
             }
             /* Do this check whether lenient or strict */
-            if ((result=is_legal_utf8(data, extra_bytes_to_read+1)) != conv_errc()) 
+            if ((result=is_legal_utf8(it, extra_bytes_to_read+1)) != unicode_errc()) 
             {
                 break;
             }
@@ -693,27 +707,27 @@ namespace jsoncons { namespace unicode_traits {
             switch (extra_bytes_to_read) 
             {
                 case 5: 
-                    ch += static_cast<uint8_t>(*data++); 
+                    ch += *it++; 
                     ch <<= 6;
                     JSONCONS_FALLTHROUGH;
                 case 4: 
-                    ch += static_cast<uint8_t>(*data++); 
+                    ch += *it++; 
                     ch <<= 6;
                     JSONCONS_FALLTHROUGH;
                 case 3: 
-                    ch += static_cast<uint8_t>(*data++); 
+                    ch += *it++; 
                     ch <<= 6;
                     JSONCONS_FALLTHROUGH;
                 case 2: 
-                    ch += static_cast<uint8_t>(*data++); 
+                    ch += *it++; 
                     ch <<= 6;
                     JSONCONS_FALLTHROUGH;
                 case 1: 
-                    ch += static_cast<uint8_t>(*data++); 
+                    ch += *it++; 
                     ch <<= 6;
                     JSONCONS_FALLTHROUGH;
                 case 0: 
-                    ch += static_cast<uint8_t>(*data++);
+                    ch += *it++;
                     break;
             }
             ch -= offsets_from_utf8[extra_bytes_to_read];
@@ -725,9 +739,9 @@ namespace jsoncons { namespace unicode_traits {
                  */
                 if (is_surrogate(ch) ) 
                 {
-                    if (flags == conv_flags::strict) {
-                        data -= (extra_bytes_to_read+1); /* return to the illegal value itself */
-                        result = conv_errc::source_illegal;
+                    if (flags == strict_flag::strict) {
+                        it -= (extra_bytes_to_read+1); /* return to the illegal value itself */
+                        result = unicode_errc::source_illegal;
                         break;
                     } else {
                         target.push_back(replacement_char);
@@ -736,30 +750,30 @@ namespace jsoncons { namespace unicode_traits {
                     target.push_back(ch);
                 }
             } else { /* i.e., ch > max_legal_utf32 */
-                result = conv_errc::source_illegal;
+                result = unicode_errc::source_illegal;
                 target.push_back(replacement_char);
             }
         }
-        return convert_result<CharT>{data,result} ;
+        return unicode_result<CharT>{reinterpret_cast<const CharT*>(it),result} ;
     }
 
     // utf16
 
     template <typename CharT,typename Container>
-    typename std::enable_if<extension_traits::is_char16<CharT>::value                            
-                            && extension_traits::is_back_insertable<Container>::value
-                            && extension_traits::is_char8<typename Container::value_type>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char16<CharT>::value                            
+                            && ext_traits::is_back_insertable<Container>::value
+                            && ext_traits::is_char8<typename Container::value_type>::value,
+                            unicode_result<CharT>>::type 
     convert(const CharT* data, std::size_t length, 
                      Container& target, 
-                     conv_flags flags = conv_flags::strict) {
-        conv_errc  result = conv_errc();
+                     strict_flag flags = strict_flag::strict) {
+        unicode_errc  result{};
 
         const CharT* last = data + length;
         while (data < last) {
-            unsigned short bytes_to_write = 0;
-            const uint32_t byteMask = 0xBF;
-            const uint32_t byteMark = 0x80; 
+            uint16_t bytes_to_write = 0;
+            static constexpr uint32_t byteMask = 0xBF;
+            static constexpr uint32_t byteMark = 0x80; 
             uint32_t ch = *data++;
             /* If we have a surrogate pair, convert to uint32_t data. */
             if (is_high_surrogate(ch)) 
@@ -772,22 +786,22 @@ namespace jsoncons { namespace unicode_traits {
                         ch = ((ch - sur_high_start) << half_shift)
                             + (ch2 - sur_low_start) + half_base;
                         ++data;
-                    } else if (flags == conv_flags::strict) { /* ptr's an unpaired high surrogate */
+                    } else if (flags == strict_flag::strict) { /* ptr's an unpaired high surrogate */
                         --data; /* return to the illegal value itself */
-                        result = conv_errc::unpaired_high_surrogate;
+                        result = unicode_errc::unpaired_high_surrogate;
                         break;
                     }
                 } else { /* We don't have the 16 bits following the high surrogate. */
                     --data; /* return to the high surrogate */
-                    result = conv_errc::source_exhausted;
+                    result = unicode_errc::source_exhausted;
                     break;
                 }
-            } else if (flags == conv_flags::strict) {
+            } else if (flags == strict_flag::strict) {
                 /* UTF-16 surrogate values are illegal in UTF-32 */
                 if (is_low_surrogate(ch)) 
                 {
                     --data; /* return to the illegal value itself */
-                    result = conv_errc::source_illegal;
+                    result = unicode_errc::source_illegal;
                     break;
                 }
             }
@@ -842,19 +856,19 @@ namespace jsoncons { namespace unicode_traits {
                 break;
             }
         }
-        return convert_result<CharT>{data,result} ;
+        return unicode_result<CharT>{data,result} ;
     }
 
     template <typename CharT,typename Container>
-    typename std::enable_if<extension_traits::is_char16<CharT>::value                            
-                            && extension_traits::is_back_insertable<Container>::value
-                            && extension_traits::is_char16<typename Container::value_type>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char16<CharT>::value                            
+                            && ext_traits::is_back_insertable<Container>::value
+                            && ext_traits::is_char16<typename Container::value_type>::value,
+                            unicode_result<CharT>>::type 
     convert(const CharT* data, std::size_t length, 
             Container& target, 
-            conv_flags flags = conv_flags::strict) 
+            strict_flag flags = strict_flag::strict) 
     {
-        conv_errc  result = conv_errc();
+        unicode_errc  result{};
 
         const CharT* last = data + length;
         while (data != last) 
@@ -871,22 +885,22 @@ namespace jsoncons { namespace unicode_traits {
                         target.push_back((uint16_t)ch);
                         target.push_back((uint16_t)ch2);
                         ++data;
-                    } else if (flags == conv_flags::strict) { /* ptr's an unpaired high surrogate */
+                    } else if (flags == strict_flag::strict) { /* ptr's an unpaired high surrogate */
                         --data; /* return to the illegal value itself */
-                        result = conv_errc::unpaired_high_surrogate;
+                        result = unicode_errc::unpaired_high_surrogate;
                         break;
                     }
                 } else { /* We don't have the 16 bits following the high surrogate. */
                     --data; /* return to the high surrogate */
-                    result = conv_errc::source_exhausted;
+                    result = unicode_errc::source_exhausted;
                     break;
                 }
             } else if (is_low_surrogate(ch)) 
             {
                 // illegal leading low surrogate
-                if (flags == conv_flags::strict) {
+                if (flags == strict_flag::strict) {
                     --data; /* return to the illegal value itself */
-                    result = conv_errc::source_illegal;
+                    result = unicode_errc::source_illegal;
                     break;
                 }
                 else
@@ -899,19 +913,19 @@ namespace jsoncons { namespace unicode_traits {
                 target.push_back((uint16_t)ch);
             }
         }
-        return convert_result<CharT>{data,result} ;
+        return unicode_result<CharT>{data,result} ;
     }
 
     template <typename CharT,typename Container>
-    typename std::enable_if<extension_traits::is_char16<CharT>::value                            
-                            && extension_traits::is_back_insertable<Container>::value
-                            && extension_traits::is_char32<typename Container::value_type>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char16<CharT>::value                            
+                            && ext_traits::is_back_insertable<Container>::value
+                            && ext_traits::is_char32<typename Container::value_type>::value,
+                            unicode_result<CharT>>::type 
     convert(const CharT* data, std::size_t length, 
             Container& target, 
-            conv_flags flags = conv_flags::strict) 
+            strict_flag flags = strict_flag::strict) 
     {
-        conv_errc  result = conv_errc();
+        unicode_errc  result{};
 
         const CharT* last = data + length;
         while (data != last) 
@@ -929,56 +943,56 @@ namespace jsoncons { namespace unicode_traits {
                         ch = ((ch - sur_high_start) << half_shift)
                             + (ch2 - sur_low_start) + half_base;
                         ++data;
-                    } else if (flags == conv_flags::strict) { /* ptr's an unpaired high surrogate */
+                    } else if (flags == strict_flag::strict) { /* ptr's an unpaired high surrogate */
                         --data; /* return to the illegal value itself */
-                        result = conv_errc::source_illegal;
+                        result = unicode_errc::source_illegal;
                         break;
                     }
                 } else { /* We don't have the 16 bits following the high surrogate. */
                     --data; /* return to the high surrogate */
-                    result = conv_errc::source_exhausted;
+                    result = unicode_errc::source_exhausted;
                     break;
                 }
-            } else if (flags == conv_flags::strict) {
+            } else if (flags == strict_flag::strict) {
                 /* UTF-16 surrogate values are illegal in UTF-32 */
                 if (is_low_surrogate(ch) ) 
                 {
                     --data; /* return to the illegal value itself */
-                    result = conv_errc::source_illegal;
+                    result = unicode_errc::source_illegal;
                     break;
                 }
             }
             target.push_back(ch);
         }
-        return convert_result<CharT>{data,result} ;
+        return unicode_result<CharT>{data,result} ;
     }
 
     // utf32
 
     template <typename CharT,typename Container>
-    typename std::enable_if<extension_traits::is_char32<CharT>::value                            
-                            && extension_traits::is_back_insertable<Container>::value
-                            && extension_traits::is_char8<typename Container::value_type>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char32<CharT>::value                            
+                            && ext_traits::is_back_insertable<Container>::value
+                            && ext_traits::is_char8<typename Container::value_type>::value,
+                            unicode_result<CharT>>::type 
     convert(const CharT* data, std::size_t length, 
             Container& target, 
-            conv_flags flags = conv_flags::strict) 
+            strict_flag flags = strict_flag::strict) 
     {
-        conv_errc  result = conv_errc();
+        unicode_errc  result{};
         const CharT* last = data + length;
         while (data < last) 
         {
-            unsigned short bytes_to_write = 0;
-            const uint32_t byteMask = 0xBF;
-            const uint32_t byteMark = 0x80; 
+            uint16_t bytes_to_write = 0;
+            static constexpr uint32_t byteMask = 0xBF;
+            static constexpr uint32_t byteMark = 0x80; 
             uint32_t ch = *data++;
-            if (flags == conv_flags::strict ) 
+            if (flags == strict_flag::strict ) 
             {
                 /* UTF-16 surrogate values are illegal in UTF-32 */
                 if (is_surrogate(ch)) 
                 {
                     --data; /* return to the illegal value itself */
-                    result = conv_errc::illegal_surrogate_value;
+                    result = unicode_errc::illegal_surrogate_value;
                     break;
                 }
             }
@@ -993,7 +1007,7 @@ namespace jsoncons { namespace unicode_traits {
             } else {                            
                 bytes_to_write = 3;
                 ch = replacement_char;
-                result = conv_errc::source_illegal;
+                result = unicode_errc::source_illegal;
             }
 
             uint8_t byte1 = 0;
@@ -1038,19 +1052,19 @@ namespace jsoncons { namespace unicode_traits {
                 break;
             }
         }
-        return convert_result<CharT>{data,result} ;
+        return unicode_result<CharT>{data,result} ;
     }
 
     template <typename CharT,typename Container>
-    typename std::enable_if<extension_traits::is_char32<CharT>::value                            
-                            && extension_traits::is_back_insertable<Container>::value
-                            && extension_traits::is_char16<typename Container::value_type>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char32<CharT>::value                            
+                            && ext_traits::is_back_insertable<Container>::value
+                            && ext_traits::is_char16<typename Container::value_type>::value,
+                            unicode_result<CharT>>::type 
     convert(const CharT* data, std::size_t length, 
             Container& target, 
-            conv_flags flags = conv_flags::strict) 
+            strict_flag flags = strict_flag::strict) 
     {
-        conv_errc  result = conv_errc();
+        unicode_errc  result{};
 
         const CharT* last = data + length;
         while (data != last) 
@@ -1060,9 +1074,9 @@ namespace jsoncons { namespace unicode_traits {
                 /* UTF-16 surrogate values are illegal in UTF-32; 0xffff or 0xfffe are both reserved values */
                 if (is_surrogate(ch) ) 
                 {
-                    if (flags == conv_flags::strict) {
+                    if (flags == strict_flag::strict) {
                         --data; /* return to the illegal value itself */
-                        result = conv_errc::source_illegal;
+                        result = unicode_errc::source_illegal;
                         break;
                     } else {
                         target.push_back(replacement_char);
@@ -1071,8 +1085,8 @@ namespace jsoncons { namespace unicode_traits {
                     target.push_back((uint16_t)ch); /* normal case */
                 }
             } else if (ch > max_legal_utf32) {
-                if (flags == conv_flags::strict) {
-                    result = conv_errc::source_illegal;
+                if (flags == strict_flag::strict) {
+                    result = unicode_errc::source_illegal;
                 } else {
                     target.push_back(replacement_char);
                 }
@@ -1083,31 +1097,31 @@ namespace jsoncons { namespace unicode_traits {
                 target.push_back((uint16_t)((ch & half_mask) + sur_low_start));
             }
         }
-        return convert_result<CharT>{data,result} ;
+        return unicode_result<CharT>{data,result} ;
     }
 
     template <typename CharT,typename Container>
-    typename std::enable_if<extension_traits::is_char32<CharT>::value                            
-                            && extension_traits::is_back_insertable<Container>::value
-                            && extension_traits::is_char32<typename Container::value_type>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char32<CharT>::value                            
+                            && ext_traits::is_back_insertable<Container>::value
+                            && ext_traits::is_char32<typename Container::value_type>::value,
+                            unicode_result<CharT>>::type 
     convert(const CharT* data, std::size_t length, 
             Container& target, 
-            conv_flags flags = conv_flags::strict) 
+            strict_flag flags = strict_flag::strict) 
     {
-        conv_errc  result = conv_errc();
+        unicode_errc  result{};
 
         const CharT* last = data + length;
         while (data != last) 
         {
             uint32_t ch = *data++;
-            if (flags == conv_flags::strict ) 
+            if (flags == strict_flag::strict ) 
             {
                 /* UTF-16 surrogate values are illegal in UTF-32 */
                 if (is_surrogate(ch)) 
                 {
                     --data; /* return to the illegal value itself */
-                    result = conv_errc::illegal_surrogate_value;
+                    result = unicode_errc::illegal_surrogate_value;
                     break;
                 }
             }
@@ -1118,45 +1132,53 @@ namespace jsoncons { namespace unicode_traits {
             else
             {
                 target.push_back(replacement_char);
-                result = conv_errc::source_illegal;
+                result = unicode_errc::source_illegal;
             }
         }
-        return convert_result<CharT>{data,result} ;
+        return unicode_result<CharT>{data,result} ;
     }
 
     // validate
 
     template <typename CharT>
-    typename std::enable_if<extension_traits::is_char8<CharT>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char8<CharT>::value,
+                            unicode_result<CharT>>::type 
     validate(const CharT* data, std::size_t length) noexcept
     {
-        conv_errc  result = conv_errc();
-        const CharT* last = data + length;
-        while (data != last) 
+        const uint8_t* it = reinterpret_cast<const uint8_t*>(data);
+        const uint8_t* end = it + length;
+
+        unicode_errc  result{};
+        while (it != end) 
         {
-            std::size_t len = static_cast<std::size_t>(trailing_bytes_for_utf8[static_cast<uint8_t>(*data)]) + 1;
-            if (len > (std::size_t)(last - data))
+            if ((end - it) >= 8)
             {
-                return convert_result<CharT>{data, conv_errc::source_exhausted};
+                JSONCONS_REPEAT8({if (JSONCONS_LIKELY((*it & 0x80) == 0)) ++it; else goto non_ascii;})
+                continue;
             }
-            if ((result=is_legal_utf8(data, len)) != conv_errc())
+    non_ascii:
+            const std::size_t len = static_cast<std::size_t>(trailing_bytes_for_utf8[*it]) + 1;
+            if (len > (std::size_t)(end - it))
             {
-                return convert_result<CharT>{data,result} ;
+                return unicode_result<CharT>{reinterpret_cast<const CharT*>(it), unicode_errc::source_exhausted};
             }
-            data += len;
+            if ((result=is_legal_utf8(it, len)) != unicode_errc())
+            {
+                return unicode_result<CharT>{reinterpret_cast<const CharT*>(it),result} ;
+            }
+            it += len;
         }
-        return convert_result<CharT>{data,result} ;
+        return unicode_result<CharT>{reinterpret_cast<const CharT*>(it),result} ;
     }
 
     // utf16
 
     template <typename CharT>
-    typename std::enable_if<extension_traits::is_char16<CharT>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char16<CharT>::value,
+                            unicode_result<CharT>>::type 
     validate(const CharT* data, std::size_t length)  noexcept
     {
-        conv_errc  result = conv_errc();
+        unicode_errc  result{};
 
         const CharT* last = data + length;
         while (data != last) 
@@ -1173,14 +1195,14 @@ namespace jsoncons { namespace unicode_traits {
                         ++data;
                     } else {
                         --data; /* return to the illegal value itself */
-                        result = conv_errc::unpaired_high_surrogate;
+                        result = unicode_errc::unpaired_high_surrogate;
                         break;
                     }
                 } 
                 else // We don't have the 16 bits following the high surrogate.  
                 { 
                     --data; /* return to the high surrogate */
-                    result = conv_errc::source_exhausted;
+                    result = unicode_errc::source_exhausted;
                     break;
                 }
             } 
@@ -1188,21 +1210,21 @@ namespace jsoncons { namespace unicode_traits {
             {
                 /* UTF-16 surrogate values are illegal in UTF-32 */
                 --data; /* return to the illegal value itself */
-                result = conv_errc::source_illegal;
+                result = unicode_errc::source_illegal;
                 break;
             }
         }
-        return convert_result<CharT>{data,result} ;
+        return unicode_result<CharT>{data,result} ;
     }
 
     // utf32
 
     template <typename CharT>
-    typename std::enable_if<extension_traits::is_char32<CharT>::value,
-                            convert_result<CharT>>::type 
+    typename std::enable_if<ext_traits::is_char32<CharT>::value,
+                            unicode_result<CharT>>::type 
     validate(const CharT* data, std::size_t length) noexcept
     {
-        conv_errc  result = conv_errc();
+        unicode_errc  result{};
 
         const CharT* last = data + length;
         while (data != last) 
@@ -1212,15 +1234,15 @@ namespace jsoncons { namespace unicode_traits {
             if (is_surrogate(ch)) 
             {
                 --data; /* return to the illegal value itself */
-                result = conv_errc::illegal_surrogate_value;
+                result = unicode_errc::illegal_surrogate_value;
                 break;
             }
             if (!(ch <= max_legal_utf32))
             {
-                result = conv_errc::source_illegal;
+                result = unicode_errc::source_illegal;
             }
         }
-        return convert_result<CharT>{data, result} ;
+        return unicode_result<CharT>{data, result} ;
     }
 
     enum class encoding {u8,u16le,u16be,u32le,u32be,undetected};
@@ -1302,28 +1324,28 @@ namespace jsoncons { namespace unicode_traits {
     // count_codepoints
 
     template <typename CharT>
-    typename std::enable_if<extension_traits::is_char8<CharT>::value || extension_traits::is_char16<CharT>::value || extension_traits::is_char32<CharT>::value, std::size_t>::type 
+    typename std::enable_if<ext_traits::is_char8<CharT>::value || ext_traits::is_char16<CharT>::value || ext_traits::is_char32<CharT>::value, std::size_t>::type 
     count_codepoints(const CharT* data, std::size_t length, 
-                     conv_flags flags = conv_flags::strict) noexcept
+                     strict_flag flags = strict_flag::strict) noexcept
     {
-        conv_errc ec = conv_errc();
+        unicode_errc ec = unicode_errc();
 
         std::size_t count = 0;
-        const CharT* ptr = data;
-        const CharT* last = data + length;
+        const CharT* it = data;
+        const CharT* end = data + length;
 
-        for (; ptr < last; ++count) 
+        for (; it < end; ++count) 
         {
             uint32_t cp = 0;
-            auto r = to_codepoint(ptr, last, cp, flags);
-            if (r.ec != conv_errc())
+            auto r = to_codepoint(it, end, cp, flags);
+            if (r.ec != unicode_errc())
             {
                 ec = r.ec;
                 break;
             }
-            ptr = r.ptr;
+            it = r.ptr;
         }
-        return ec == conv_errc() && ptr == last ? count : 0;
+        return ec == unicode_errc() && it == end ? count : 0;
     }
 
 } // unicode_traits

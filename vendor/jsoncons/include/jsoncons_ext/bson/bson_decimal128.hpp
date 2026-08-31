@@ -40,10 +40,11 @@
 
 #include <jsoncons/config/compiler_support.hpp>
 #include <jsoncons/config/jsoncons_config.hpp>
-#include <jsoncons/detail/parse_number.hpp>
-#include <jsoncons/detail/write_number.hpp>
+#include <jsoncons/utility/read_number.hpp>
+#include <jsoncons/utility/write_number.hpp>
 
-namespace jsoncons { namespace bson {
+namespace jsoncons { 
+namespace bson {
 
     struct decimal128_to_chars_result 
     {
@@ -175,7 +176,7 @@ namespace jsoncons { namespace bson {
                                      bson_uint128_t *quotient, /* OUT */
                                      uint32_t *rem)             /* OUT */
         {
-            const uint32_t DIVISOR = 1000 * 1000 * 1000;
+            static constexpr uint32_t DIVISOR = 1000 * 1000 * 1000;
             uint64_t _rem = 0;
             int i = 0;
             
@@ -332,14 +333,14 @@ namespace jsoncons { namespace bson {
     inline
     decimal128_to_chars_result decimal128_to_chars(char* first, char* last, const decimal128_t& dec)
     {
-        const std::string bson_decimal128_inf = "Infinity";
-        const std::string bson_decimal128_nan = "NaN";
+        static const std::string bson_decimal128_inf = "Infinity";
+        static const std::string bson_decimal128_nan = "NaN";
 
-        const uint32_t combination_mask = 0x1f;   /* Extract least significant 5 bits */
-        const uint32_t exponent_mask = 0x3fff;    /* Extract least significant 14 bits */
-        const uint32_t combination_infinity = 30; /* Value of combination field for Inf */
-        const uint32_t combination_nan = 31;      /* Value of combination field for NaN */
-        const uint32_t exponent_bias = 6176;      /* decimal128 exponent bias */
+        static constexpr uint32_t combination_mask = 0x1f;   /* Extract least significant 5 bits */
+        static constexpr uint32_t exponent_mask = 0x3fff;    /* Extract least significant 14 bits */
+        static constexpr uint32_t combination_infinity = 30; /* Value of combination field for Inf */
+        static constexpr uint32_t combination_nan = 31;      /* Value of combination field for NaN */
+        static constexpr uint32_t exponent_bias = 6176;      /* decimal128 exponent bias */
 
         char* str_out = first;      /* output pointer in string */
         char significand_str[35]; /* decoded significand digits */
@@ -386,7 +387,7 @@ namespace jsoncons { namespace bson {
                }
                *str_out = 0;
               //strcpy_s (str_out, last-str_out, bson_decimal128_inf.c_str());
-              return decimal128_to_chars_result{str_out, std::errc()};
+              return decimal128_to_chars_result{str_out, std::errc{}};
            } else if (combination == combination_nan) { /* NaN */
                /* first, not str_out, to erase the sign */
                str_out = first;
@@ -398,7 +399,7 @@ namespace jsoncons { namespace bson {
                *str_out = 0;
               //strcpy_s (first, last-first, bson_decimal128_nan.c_str());
               /* we don't care about the NaN payload. */
-               return decimal128_to_chars_result{str_out, std::errc()};
+               return decimal128_to_chars_result{str_out, std::errc{}};
            } else {
               biased_exponent = (high >> 15) & exponent_mask;
               significand_msb = 0x8 + ((high >> 14) & 0x1);
@@ -493,7 +494,7 @@ namespace jsoncons { namespace bson {
            if (scientific_exponent >= 0) {
                s.push_back('+');
            }
-           jsoncons::detail::from_integer(scientific_exponent, s);
+           jsoncons::from_integer(scientific_exponent, s);
            if (str_out + s.size() < last) 
            {
                std::memcpy(str_out, s.data(), s.size());
@@ -535,7 +536,7 @@ namespace jsoncons { namespace bson {
               }
            }
         }
-        return decimal128_to_chars_result{str_out, std::errc()};
+        return decimal128_to_chars_result{str_out, std::errc{}};
     }
 
 
@@ -569,9 +570,9 @@ namespace jsoncons { namespace bson {
     inline
     decimal128_from_chars_result decimal128_from_chars(const char* first, const char* last, decimal128_t& dec) 
     {
-        const string_view inf_str = "inf";
-        const string_view infinity_str = "infinity";
-        const string_view nan_str = "nan";
+        static const string_view inf_str = "inf";
+        static const string_view infinity_str = "infinity";
+        static const string_view nan_str = "nan";
 
         ptrdiff_t len = last - first;
 
@@ -617,10 +618,10 @@ namespace jsoncons { namespace bson {
                detail::dec128_istreq (str_read, last, infinity_str.data(), infinity_str.data()+infinity_str.length())) 
            {
                dec = is_negative ? decimal128_limits::neg_infinity() : decimal128_limits::infinity();
-              return decimal128_from_chars_result{str_read,std::errc()};
+              return decimal128_from_chars_result{str_read,std::errc{}};
            } else if (detail::dec128_istreq (str_read, last, nan_str.data(), nan_str.data()+nan_str.length())) {
               dec = decimal128_limits::nan();
-              return decimal128_from_chars_result{str_read,std::errc()};
+              return decimal128_from_chars_result{str_read,std::errc{}};
            }
  
            dec = decimal128_limits::nan();
@@ -676,8 +677,8 @@ namespace jsoncons { namespace bson {
            if (*str_read == '+') {
                ++str_read;
            }
-           auto result = jsoncons::detail::to_integer(str_read, last - str_read, exponent);
-           if (result.ec != jsoncons::detail::to_integer_errc()) 
+           auto result = jsoncons::to_integer(str_read, last - str_read, exponent);
+           if (result.ec != std::errc{}) 
            {
                dec = decimal128_limits::nan();
                return decimal128_from_chars_result{str_read,std::errc::invalid_argument};
@@ -864,7 +865,7 @@ namespace jsoncons { namespace bson {
            dec.high |= 0x8000000000000000ull;
         }
  
-        return decimal128_from_chars_result{str_read,std::errc()};
+        return decimal128_from_chars_result{str_read,std::errc{}};
     }
 
 } // namespace bson

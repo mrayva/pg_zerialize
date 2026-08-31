@@ -1,4 +1,4 @@
-// Copyright 2013-2025 Daniel Parker
+// Copyright 2013-2026 Daniel Parker
 // Distributed under the Boost license, Version 1.0.
 // (See accompanying file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 
@@ -8,10 +8,11 @@
 #define JSONCONS_BASIC_JSON_HPP
 
 #include <algorithm> // std::swap
-#include <cstring>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <initializer_list> // std::initializer_list
+#include <istream> 
 #include <istream> // std::basic_istream
 #include <limits> // std::numeric_limits
 #include <memory> // std::allocator
@@ -25,27 +26,30 @@
 #include <vector>
 
 #include <jsoncons/allocator_set.hpp>
-#include <jsoncons/utility/byte_string.hpp>
 #include <jsoncons/config/compiler_support.hpp>
 #include <jsoncons/config/version.hpp>
+#include <jsoncons/conv_error.hpp>
+#include <jsoncons/conversion_result.hpp>
 #include <jsoncons/json_array.hpp>
 #include <jsoncons/json_decoder.hpp>
 #include <jsoncons/json_encoder.hpp>
 #include <jsoncons/json_error.hpp>
 #include <jsoncons/json_exception.hpp>
 #include <jsoncons/json_fwd.hpp>
-#include <jsoncons/json_object.hpp>
+#include <jsoncons/ordered_json_object.hpp>
+#include <jsoncons/sorted_json_object.hpp>
 #include <jsoncons/json_options.hpp>
 #include <jsoncons/json_reader.hpp>
 #include <jsoncons/json_type.hpp>
-#include <jsoncons/json_type_traits.hpp>
+#include <jsoncons/reflect/json_traits.hpp>
 #include <jsoncons/pretty_print.hpp>
-#include <jsoncons/ser_context.hpp>
+#include <jsoncons/semantic_tag.hpp>
+#include <jsoncons/ser_utils.hpp>
 #include <jsoncons/source.hpp>
-#include <jsoncons/tag_type.hpp>
 #include <jsoncons/utility/bigint.hpp>
+#include <jsoncons/utility/byte_string.hpp>
 #include <jsoncons/utility/heap_string.hpp>
-#include <jsoncons/utility/extension_traits.hpp>
+#include <jsoncons/utility/more_type_traits.hpp>
 #include <jsoncons/utility/unicode_traits.hpp>
 
 #if defined(JSONCONS_HAS_POLYMORPHIC_ALLOCATOR)
@@ -54,7 +58,7 @@
 
 namespace jsoncons { 
 
-    namespace extension_traits {
+    namespace ext_traits {
 
         template <typename Container>
         using 
@@ -82,123 +86,118 @@ namespace jsoncons {
 
         template <typename T>
         struct is_basic_json<T,
-            typename std::enable_if<extension_traits::is_detected<detail::basic_json_t,typename std::decay<T>::type>::value>::type
+            typename std::enable_if<ext_traits::is_detected<detail::basic_json_t,typename std::decay<T>::type>::value>::type
         > : std::true_type {};
 
-    } // namespace extension_traits
+    } // namespace ext_traits
 
     namespace detail {
 
-        template <typename Iterator,typename Enable = void>
-        class random_access_iterator_wrapper
-        {
-        };
-
         template <typename Iterator>
-        class random_access_iterator_wrapper<Iterator,
-                 typename std::enable_if<std::is_same<typename std::iterator_traits<Iterator>::iterator_category, 
-                                                      std::random_access_iterator_tag>::value>::type> 
+        class json_object_iterator_adaptor
         { 
-            Iterator it_; 
+            Iterator current_; 
+            typedef std::iterator_traits<Iterator> traits_type;
+
             bool has_value_;
 
-            template <typename Iter,typename Enable> 
-            friend class random_access_iterator_wrapper;
+            template <typename Iter> 
+            friend class json_object_iterator_adaptor;
         public:
             using iterator_category = std::random_access_iterator_tag;
 
-            using value_type = typename std::iterator_traits<Iterator>::value_type;
-            using difference_type = typename std::iterator_traits<Iterator>::difference_type;
-            using pointer = typename std::iterator_traits<Iterator>::pointer;
-            using reference = typename std::iterator_traits<Iterator>::reference;
+            using value_type = typename traits_type::value_type;
+            using difference_type = typename traits_type::difference_type;
+            using reference = typename traits_type::reference;
+            using pointer = typename traits_type::pointer;
         
-            random_access_iterator_wrapper() : it_(), has_value_(false) 
+            json_object_iterator_adaptor() : current_(), has_value_(false) 
             { 
             }
 
-            explicit random_access_iterator_wrapper(Iterator ptr) : it_(ptr), has_value_(true)  
+            explicit json_object_iterator_adaptor(Iterator ptr) : current_(ptr), has_value_(true)  
             {
             }
 
-            random_access_iterator_wrapper(const random_access_iterator_wrapper&) = default;
-            random_access_iterator_wrapper(random_access_iterator_wrapper&&) = default;
-            random_access_iterator_wrapper& operator=(const random_access_iterator_wrapper&) = default;
-            random_access_iterator_wrapper& operator=(random_access_iterator_wrapper&&) = default;
+            json_object_iterator_adaptor(const json_object_iterator_adaptor&) = default;
+            json_object_iterator_adaptor(json_object_iterator_adaptor&&) = default;
+            json_object_iterator_adaptor& operator=(const json_object_iterator_adaptor&) = default;
+            json_object_iterator_adaptor& operator=(json_object_iterator_adaptor&&) = default;
 
             template <typename Iter,
-                      class=typename std::enable_if<!std::is_same<Iter,Iterator>::value && std::is_convertible<Iter,Iterator>::value>::type>
-            random_access_iterator_wrapper(const random_access_iterator_wrapper<Iter>& other)
-                : it_(other.it_), has_value_(other.has_value_)
+                      typename=typename std::enable_if<!std::is_same<Iter,Iterator>::value && std::is_convertible<Iter,Iterator>::value>::type>
+            json_object_iterator_adaptor(const json_object_iterator_adaptor<Iter>& other)
+                : current_(other.current_), has_value_(other.has_value_)
             {
             }
 
             operator Iterator() const
             { 
-                return it_; 
+                return current_; 
             }
 
             reference operator*() const 
             {
-                return *it_;
+                return *current_;
             }
 
             pointer operator->() const 
             {
-                return &(*it_);
+                return &(*current_);
             }
 
-            random_access_iterator_wrapper& operator++() 
+            json_object_iterator_adaptor& operator++() 
             {
-                ++it_;
+                ++current_;
                 return *this;
             }
 
-            random_access_iterator_wrapper operator++(int) 
+            json_object_iterator_adaptor operator++(int) 
             {
-                random_access_iterator_wrapper temp = *this;
+                json_object_iterator_adaptor temp = *this;
                 ++*this;
                 return temp;
             }
 
-            random_access_iterator_wrapper& operator--() 
+            json_object_iterator_adaptor& operator--() 
             {
-                --it_;
+                --current_;
                 return *this;
             }
 
-            random_access_iterator_wrapper operator--(int) 
+            json_object_iterator_adaptor operator--(int) 
             {
-                random_access_iterator_wrapper temp = *this;
+                json_object_iterator_adaptor temp = *this;
                 --*this;
                 return temp;
             }
 
-            random_access_iterator_wrapper& operator+=(const difference_type offset) 
+            json_object_iterator_adaptor& operator+=(const difference_type offset) 
             {
-                it_ += offset;
+                current_ += offset;
                 return *this;
             }
 
-            random_access_iterator_wrapper operator+(const difference_type offset) const 
+            json_object_iterator_adaptor operator+(const difference_type offset) const 
             {
-                random_access_iterator_wrapper temp = *this;
+                json_object_iterator_adaptor temp = *this;
                 return temp += offset;
             }
 
-            random_access_iterator_wrapper& operator-=(const difference_type offset) 
+            json_object_iterator_adaptor& operator-=(const difference_type offset) 
             {
                 return *this += -offset;
             }
 
-            random_access_iterator_wrapper operator-(const difference_type offset) const 
+            json_object_iterator_adaptor operator-(const difference_type offset) const 
             {
-                random_access_iterator_wrapper temp = *this;
+                json_object_iterator_adaptor temp = *this;
                 return temp -= offset;
             }
 
-            difference_type operator-(const random_access_iterator_wrapper& rhs) const noexcept
+            difference_type operator-(const json_object_iterator_adaptor& rhs) const noexcept
             {
-                return it_ - rhs.it_;
+                return current_ - rhs.current_;
             }
 
             reference operator[](const difference_type offset) const noexcept
@@ -206,53 +205,47 @@ namespace jsoncons {
                 return *(*this + offset);
             }
 
-            bool operator==(const random_access_iterator_wrapper& rhs) const noexcept
+            bool operator==(const json_object_iterator_adaptor& rhs) const noexcept
             {
-                if (!has_value_ || !rhs.has_value_)
+                if (JSONCONS_LIKELY(has_value_ && rhs.has_value_))
                 {
-                    return has_value_ == rhs.has_value_ ? true : false;
+                    return current_ == rhs.current_;
                 }
-                else
-                {
-                    return it_ == rhs.it_;
-                }
+                return !has_value_ && !rhs.has_value_;
             }
 
-            bool operator!=(const random_access_iterator_wrapper& rhs) const noexcept
+            bool operator!=(const json_object_iterator_adaptor& rhs) const noexcept
             {
                 return !(*this == rhs);
             }
 
-            bool operator<(const random_access_iterator_wrapper& rhs) const noexcept
+            bool operator<(const json_object_iterator_adaptor& rhs) const noexcept
             {
-                if (!has_value_ || !rhs.has_value_)
+                if (JSONCONS_LIKELY(has_value_ && rhs.has_value_))
                 {
-                    return has_value_ == rhs.has_value_ ? false :(has_value_ ? false : true);
+                    return current_ < rhs.current_;
                 }
-                else
-                {
-                    return it_ < rhs.it_;
-                }
+                return has_value_ ? false : (rhs.has_value_ ? true : false);
             }
 
-            bool operator>(const random_access_iterator_wrapper& rhs) const noexcept
+            bool operator>(const json_object_iterator_adaptor& rhs) const noexcept
             {
                 return rhs < *this;
             }
 
-            bool operator<=(const random_access_iterator_wrapper& rhs) const noexcept
+            bool operator<=(const json_object_iterator_adaptor& rhs) const noexcept
             {
                 return !(rhs < *this);
             }
 
-            bool operator>=(const random_access_iterator_wrapper& rhs) const noexcept
+            bool operator>=(const json_object_iterator_adaptor& rhs) const noexcept
             {
                 return !(*this < rhs);
             }
 
             inline 
-            friend random_access_iterator_wrapper<Iterator> operator+(
-                difference_type offset, random_access_iterator_wrapper<Iterator> next) 
+            friend json_object_iterator_adaptor<Iterator> operator+(
+                difference_type offset, json_object_iterator_adaptor<Iterator> next) 
             {
                 return next += offset;
             }
@@ -276,10 +269,10 @@ namespace jsoncons {
         using member_key = std::basic_string<CharT, CharTraits, Allocator>;
     };
 
-    struct order_preserving_policy
+    struct ordered_policy
     {
         template <typename KeyT,typename Json>
-        using object = order_preserving_json_object<KeyT,Json,std::vector>;
+        using object = ordered_json_object<KeyT,Json,std::vector>;
 
         template <typename Json>
         using array = json_array<Json,std::vector>;
@@ -288,6 +281,11 @@ namespace jsoncons {
         using member_key = std::basic_string<CharT, CharTraits, Allocator>;
     };
 
+
+#if !defined(JSONCONS_NO_DEPRECATED)
+    using order_preserving_policy = ordered_policy;
+#endif
+
     template <typename Policy,typename KeyT,typename Json,typename Enable=void>
     struct object_iterator_typedefs
     {
@@ -295,20 +293,20 @@ namespace jsoncons {
 
     template <typename Policy,typename KeyT,typename Json>
     struct object_iterator_typedefs<Policy, KeyT, Json,typename std::enable_if<
-        !extension_traits::is_detected<extension_traits::container_object_iterator_type_t, Policy>::value ||
-        !extension_traits::is_detected<extension_traits::container_const_object_iterator_type_t, Policy>::value>::type>
+        !ext_traits::is_detected<ext_traits::container_object_iterator_type_t, Policy>::value ||
+        !ext_traits::is_detected<ext_traits::container_const_object_iterator_type_t, Policy>::value>::type>
     {
-        using object_iterator_type = jsoncons::detail::random_access_iterator_wrapper<typename Policy::template object<KeyT,Json>::iterator>;                    
-        using const_object_iterator_type = jsoncons::detail::random_access_iterator_wrapper<typename Policy::template object<KeyT,Json>::const_iterator>;
+        using object_iterator_type = jsoncons::detail::json_object_iterator_adaptor<typename Policy::template object<KeyT,Json>::iterator>;                    
+        using const_object_iterator_type = jsoncons::detail::json_object_iterator_adaptor<typename Policy::template object<KeyT,Json>::const_iterator>;
     };
 
     template <typename Policy,typename KeyT,typename Json>
     struct object_iterator_typedefs<Policy, KeyT, Json,typename std::enable_if<
-        extension_traits::is_detected<extension_traits::container_object_iterator_type_t, Policy>::value &&
-        extension_traits::is_detected<extension_traits::container_const_object_iterator_type_t, Policy>::value>::type>
+        ext_traits::is_detected<ext_traits::container_object_iterator_type_t, Policy>::value &&
+        ext_traits::is_detected<ext_traits::container_const_object_iterator_type_t, Policy>::value>::type>
     {
-        using object_iterator_type = jsoncons::detail::random_access_iterator_wrapper<typename Policy::template object_iterator<KeyT,Json>>;
-        using const_object_iterator_type = jsoncons::detail::random_access_iterator_wrapper<typename Policy::template const_object_iterator<KeyT,Json>>;
+        using object_iterator_type = jsoncons::detail::json_object_iterator_adaptor<typename Policy::template object_iterator<KeyT,Json>>;
+        using const_object_iterator_type = jsoncons::detail::json_object_iterator_adaptor<typename Policy::template const_object_iterator<KeyT,Json>>;
     };
 
     template <typename Policy,typename KeyT,typename Json,typename Enable=void>
@@ -318,8 +316,8 @@ namespace jsoncons {
 
     template <typename Policy,typename KeyT,typename Json>
     struct array_iterator_typedefs<Policy, KeyT, Json,typename std::enable_if<
-        !extension_traits::is_detected<extension_traits::container_array_iterator_type_t, Policy>::value ||
-        !extension_traits::is_detected<extension_traits::container_const_array_iterator_type_t, Policy>::value>::type>
+        !ext_traits::is_detected<ext_traits::container_array_iterator_type_t, Policy>::value ||
+        !ext_traits::is_detected<ext_traits::container_const_array_iterator_type_t, Policy>::value>::type>
     {
         using array_iterator_type = typename Policy::template array<Json>::iterator;
         using const_array_iterator_type = typename Policy::template array<Json>::const_iterator;
@@ -327,8 +325,8 @@ namespace jsoncons {
 
     template <typename Policy,typename KeyT,typename Json>
     struct array_iterator_typedefs<Policy, KeyT, Json,typename std::enable_if<
-        extension_traits::is_detected<extension_traits::container_array_iterator_type_t, Policy>::value &&
-        extension_traits::is_detected<extension_traits::container_const_array_iterator_type_t, Policy>::value>::type>
+        ext_traits::is_detected<ext_traits::container_array_iterator_type_t, Policy>::value &&
+        ext_traits::is_detected<ext_traits::container_const_array_iterator_type_t, Policy>::value>::type>
     {
         using array_iterator_type = typename Policy::template array_iterator_type<Json>;
         using const_array_iterator_type = typename Policy::template const_array_iterator_type<Json>;
@@ -389,13 +387,13 @@ namespace jsoncons {
     class basic_json
     {
     public:
-        static_assert(std::allocator_traits<Allocator>::is_always_equal::value || extension_traits::is_propagating_allocator<Allocator>::value,
+        static_assert(std::allocator_traits<Allocator>::is_always_equal::value || ext_traits::is_propagating_allocator<Allocator>::value,
                       "Regular stateful allocators must be wrapped with std::scoped_allocator_adaptor");
 
         using allocator_type = Allocator; 
+        using storage_kind_type = json_storage_kind;
 
         using policy_type = Policy;
-
         using char_type = CharT;
         using char_traits_type = std::char_traits<char_type>;
         using string_view_type = jsoncons::basic_string_view<char_type,char_traits_type>;
@@ -611,7 +609,7 @@ namespace jsoncons {
         // long_string_storage
         struct long_string_storage
         {
-            using heap_string_factory_type = jsoncons::utility::heap_string_factory<char_type,null_type,Allocator>;
+            using heap_string_factory_type = jsoncons::heap::heap_string_factory<char_type,null_type,Allocator>;
             using pointer = typename heap_string_factory_type::pointer;
 
             uint8_t storage_kind_:4;
@@ -660,7 +658,7 @@ namespace jsoncons {
         // byte_string_storage
         struct byte_string_storage 
         {
-            using heap_string_factory_type = jsoncons::utility::heap_string_factory<uint8_t,uint64_t,Allocator>;
+            using heap_string_factory_type = jsoncons::heap::heap_string_factory<uint8_t,uint64_t,Allocator>;
             using pointer = typename heap_string_factory_type::pointer;
 
             uint8_t storage_kind_:4;
@@ -816,46 +814,64 @@ namespace jsoncons {
 #endif
 
     private:
-        struct json_const_reference_storage 
+        struct const_json_ref_storage 
         {
             uint8_t storage_kind_:4;
             uint8_t short_str_length_:4;
             semantic_tag tag_;
-            std::reference_wrapper<const basic_json> ref_;
+            const basic_json* ptr_;
 
-            json_const_reference_storage(const basic_json& ref)
-                : storage_kind_(static_cast<uint8_t>(json_storage_kind::json_const_reference)), short_str_length_(0), tag_(ref.tag()),
-                  ref_(ref)
+            const_json_ref_storage(const basic_json& ref)
+                : storage_kind_(static_cast<uint8_t>(json_storage_kind::const_json_ref)), short_str_length_(0), tag_(ref.tag())
             {
+                if (ref.storage_kind() == json_storage_kind::const_json_ref)
+                {
+                    ptr_ = ref.template cast<const_json_ref_storage>().ptr_;
+                }
+                else if (ref.storage_kind() == json_storage_kind::json_ref)
+                {
+                    ptr_ = ref.template cast<json_ref_storage>().ptr_;
+                }
+                else
+                {
+                    ptr_ = std::addressof(ref);
+                }
             }
 
             const basic_json& value() const
             {
-                return ref_.get();
+                return *ptr_;
             }
         };
 
-        struct json_reference_storage 
+        struct json_ref_storage 
         {
             uint8_t storage_kind_:4;
             uint8_t short_str_length_:4;
             semantic_tag tag_;
-            std::reference_wrapper<basic_json> ref_;
+            basic_json* ptr_;
 
-            json_reference_storage(basic_json& ref)
-                : storage_kind_(static_cast<uint8_t>(json_storage_kind::json_reference)), short_str_length_(0), tag_(ref.tag()),
-                  ref_(ref)
+            json_ref_storage(basic_json& ref)
+                : storage_kind_(static_cast<uint8_t>(json_storage_kind::json_ref)), short_str_length_(0), tag_(ref.tag())
             {
+                if (ref.storage_kind() == json_storage_kind::json_ref)
+                {
+                    ptr_ = ref.template cast<json_ref_storage>().ptr_;
+                }
+                else
+                {
+                    ptr_ = std::addressof(ref);
+                }
             }
 
             basic_json& value() 
             {
-                return ref_.get();
+                return *ptr_;
             }
 
             const basic_json& value() const
             {
-                return ref_.get();
+                return *ptr_;
             }
         };
 
@@ -874,8 +890,8 @@ namespace jsoncons {
             array_storage array_;
             object_storage object_;
             empty_object_storage empty_object_;
-            json_const_reference_storage json_const_pointer_;
-            json_reference_storage json_ref_;
+            const_json_ref_storage json_const_pointer_;
+            json_ref_storage json_ref_;
         };
 
         void destroy()
@@ -900,10 +916,10 @@ namespace jsoncons {
                 {
                     if (cast<array_storage>().ptr_ != nullptr)
                     {
-                        auto& storage = cast<array_storage>();
-                        typename array_storage::allocator_type alloc{storage.ptr_->get_allocator()};
-                        std::allocator_traits<typename array_storage::allocator_type>::destroy(alloc, extension_traits::to_plain_pointer(storage.ptr_));
-                        std::allocator_traits<typename array_storage::allocator_type>::deallocate(alloc, storage.ptr_,1);
+                        auto& stor = cast<array_storage>();
+                        typename array_storage::allocator_type alloc{stor.ptr_->get_allocator()};
+                        std::allocator_traits<typename array_storage::allocator_type>::destroy(alloc, ext_traits::to_plain_pointer(stor.ptr_));
+                        std::allocator_traits<typename array_storage::allocator_type>::deallocate(alloc, stor.ptr_,1);
                     }
                     break;
                 }
@@ -911,10 +927,10 @@ namespace jsoncons {
                 {
                     if (cast<object_storage>().ptr_ != nullptr)
                     {
-                        auto& storage = cast<object_storage>();
-                        typename object_storage::allocator_type alloc{storage.ptr_->get_allocator()};
-                        std::allocator_traits<typename object_storage::allocator_type>::destroy(alloc, extension_traits::to_plain_pointer(storage.ptr_));
-                        std::allocator_traits<typename object_storage::allocator_type>::deallocate(alloc, storage.ptr_,1);
+                        auto& stor = cast<object_storage>();
+                        typename object_storage::allocator_type alloc{stor.ptr_->get_allocator()};
+                        std::allocator_traits<typename object_storage::allocator_type>::destroy(alloc, ext_traits::to_plain_pointer(stor.ptr_));
+                        std::allocator_traits<typename object_storage::allocator_type>::deallocate(alloc, stor.ptr_,1);
                     }
                     break;
                 }
@@ -925,15 +941,15 @@ namespace jsoncons {
 
         typename long_string_storage::pointer create_long_string(const allocator_type& alloc, const char_type* data, std::size_t length)
         {
-            using heap_string_factory_type = jsoncons::utility::heap_string_factory<char_type,null_type,Allocator>;
+            using heap_string_factory_type = jsoncons::heap::heap_string_factory<char_type,null_type,Allocator>;
             return heap_string_factory_type::create(data, length, null_type(), alloc); 
         }
 
         typename byte_string_storage::pointer create_byte_string(const allocator_type& alloc, const uint8_t* data, std::size_t length,
-            uint64_t ext_tag)
+            uint64_t raw_tag)
         {
-            using heap_string_factory_type = jsoncons::utility::heap_string_factory<uint8_t,uint64_t,Allocator>;
-            return heap_string_factory_type::create(data, length, ext_tag, alloc); 
+            using heap_string_factory_type = jsoncons::heap::heap_string_factory<uint8_t,uint64_t,Allocator>;
+            return heap_string_factory_type::create(data, length, raw_tag, alloc); 
         }
         
         template <typename... Args>
@@ -944,7 +960,7 @@ namespace jsoncons {
             auto ptr = std::allocator_traits<stor_allocator_type>::allocate(stor_alloc, 1);
             JSONCONS_TRY
             {
-                std::allocator_traits<stor_allocator_type>::construct(stor_alloc, extension_traits::to_plain_pointer(ptr), 
+                std::allocator_traits<stor_allocator_type>::construct(stor_alloc, ext_traits::to_plain_pointer(ptr), 
                     std::forward<Args>(args)...);
             }
             JSONCONS_CATCH(...)
@@ -963,7 +979,7 @@ namespace jsoncons {
             auto ptr = std::allocator_traits<stor_allocator_type>::allocate(stor_alloc, 1);
             JSONCONS_TRY
             {
-                std::allocator_traits<stor_allocator_type>::construct(stor_alloc, extension_traits::to_plain_pointer(ptr), 
+                std::allocator_traits<stor_allocator_type>::construct(stor_alloc, ext_traits::to_plain_pointer(ptr), 
                     std::forward<Args>(args)...);
             }
             JSONCONS_CATCH(...)
@@ -1115,22 +1131,22 @@ namespace jsoncons {
             return array_;
         }
 
-        json_const_reference_storage& cast(identity<json_const_reference_storage>) 
+        const_json_ref_storage& cast(identity<const_json_ref_storage>) 
         {
             return json_const_pointer_;
         }
 
-        json_reference_storage& cast(identity<json_reference_storage>) 
+        json_ref_storage& cast(identity<json_ref_storage>) 
         {
             return json_ref_;
         }
 
-        const json_const_reference_storage& cast(identity<json_const_reference_storage>) const
+        const const_json_ref_storage& cast(identity<const_json_ref_storage>) const
         {
             return json_const_pointer_;
         }
 
-        const json_reference_storage& cast(identity<json_reference_storage>) const
+        const json_ref_storage& cast(identity<json_ref_storage>) const
         {
             return json_ref_;
         }
@@ -1166,8 +1182,8 @@ namespace jsoncons {
                 case json_storage_kind::byte_str  : swap_l_r<TypeL, byte_string_storage>(other); break;
                 case json_storage_kind::array        : swap_l_r<TypeL, array_storage>(other); break;
                 case json_storage_kind::object       : swap_l_r<TypeL, object_storage>(other); break;
-                case json_storage_kind::json_const_reference : swap_l_r<TypeL, json_const_reference_storage>(other); break;
-                case json_storage_kind::json_reference : swap_l_r<TypeL, json_reference_storage>(other); break;
+                case json_storage_kind::const_json_ref : swap_l_r<TypeL, const_json_ref_storage>(other); break;
+                case json_storage_kind::json_ref : swap_l_r<TypeL, json_ref_storage>(other); break;
                 default:
                     JSONCONS_UNREACHABLE();
                     break;
@@ -1176,7 +1192,15 @@ namespace jsoncons {
 
         void uninitialized_copy(const basic_json& other)
         {
-            if (is_trivial_storage(other.storage_kind()))
+            if (other.storage_kind() == json_storage_kind::const_json_ref)
+            {
+                uninitialized_copy(other.cast<const_json_ref_storage>().value());
+            }
+            else if (other.storage_kind() == json_storage_kind::json_ref)
+            {
+                uninitialized_copy(other.cast<json_ref_storage>().value());
+            }
+            else if (is_primitive_storage(other.storage_kind()))
             {
                 std::memcpy(static_cast<void*>(this), &other, sizeof(basic_json));
             }
@@ -1186,17 +1210,17 @@ namespace jsoncons {
                 {
                     case json_storage_kind::long_str:
                     {
-                        const auto& storage = other.cast<long_string_storage>();
-                        auto ptr = create_long_string(std::allocator_traits<Allocator>::select_on_container_copy_construction(storage.get_allocator()),
-                            storage.data(), storage.length());
+                        const auto& stor = other.cast<long_string_storage>();
+                        auto ptr = create_long_string(std::allocator_traits<Allocator>::select_on_container_copy_construction(stor.get_allocator()),
+                            stor.data(), stor.length());
                         construct<long_string_storage>(ptr, other.tag());
                         break;
                     }
                     case json_storage_kind::byte_str:
                     {
-                        const auto& storage = other.cast<byte_string_storage>();
-                        auto ptr = create_byte_string(std::allocator_traits<Allocator>::select_on_container_copy_construction(storage.get_allocator()),
-                            storage.data(), storage.length(), storage.ext_tag());
+                        const auto& stor = other.cast<byte_string_storage>();
+                        auto ptr = create_byte_string(std::allocator_traits<Allocator>::select_on_container_copy_construction(stor.get_allocator()),
+                            stor.data(), stor.length(), stor.ext_tag());
                         construct<byte_string_storage>(ptr, other.tag());
                         break;
                     }
@@ -1225,7 +1249,15 @@ namespace jsoncons {
 
         void uninitialized_copy_a(const basic_json& other, const Allocator& alloc)
         {
-            if (is_trivial_storage(other.storage_kind()))
+            if (other.storage_kind() == json_storage_kind::const_json_ref)
+            {
+                uninitialized_copy_a(other.cast<const_json_ref_storage>().value(), alloc);
+            }
+            else if (other.storage_kind() == json_storage_kind::json_ref)
+            {
+                uninitialized_copy_a(other.cast<json_ref_storage>().value(), alloc);
+            }
+            else if (is_primitive_storage(other.storage_kind()))
             {
                 std::memcpy(static_cast<void*>(this), &other, sizeof(basic_json));
             }
@@ -1320,7 +1352,19 @@ namespace jsoncons {
 
         void copy_assignment(const basic_json& other)
         {
-            if (is_trivial_storage(other.storage_kind()))
+            if (other.storage_kind() == json_storage_kind::const_json_ref)
+            {
+                auto alloc = cast<long_string_storage>().get_allocator();
+                destroy();
+                uninitialized_copy_a(other.cast<const_json_ref_storage>().value(), alloc);
+            }
+            else if (other.storage_kind() == json_storage_kind::json_ref)
+            {
+                auto alloc = cast<long_string_storage>().get_allocator();
+                destroy();
+                uninitialized_copy_a(other.cast<json_ref_storage>().value(), alloc);
+            }
+            else if (is_primitive_storage(other.storage_kind()))
             {
                 destroy();
                 std::memcpy(static_cast<void*>(this), &other, sizeof(basic_json));
@@ -1396,16 +1440,6 @@ namespace jsoncons {
 
     public:
 
-        basic_json& evaluate() 
-        {
-            return *this;
-        }
-
-        const basic_json& evaluate() const
-        {
-            return *this;
-        }
-
         basic_json& operator=(const basic_json& other)
         {
             if (this != &other)
@@ -1438,31 +1472,31 @@ namespace jsoncons {
             switch(storage_kind())
             {
                 case json_storage_kind::null:
-                    return json_type::null_value;
+                    return json_type::null;
                 case json_storage_kind::boolean:
-                    return json_type::bool_value;
+                    return json_type::boolean;
                 case json_storage_kind::int64:
-                    return json_type::int64_value;
+                    return json_type::int64;
                 case json_storage_kind::uint64:
-                    return json_type::uint64_value;
+                    return json_type::uint64;
                 case json_storage_kind::half_float:
-                    return json_type::half_value;
+                    return json_type::float16;
                 case json_storage_kind::float64:
-                    return json_type::double_value;
+                    return json_type::float64;
                 case json_storage_kind::short_str:
                 case json_storage_kind::long_str:
-                    return json_type::string_value;
+                    return json_type::string;
                 case json_storage_kind::byte_str:
-                    return json_type::byte_string_value;
+                    return json_type::byte_string;
                 case json_storage_kind::array:
-                    return json_type::array_value;
+                    return json_type::array;
                 case json_storage_kind::empty_object:
                 case json_storage_kind::object:
-                    return json_type::object_value;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().type();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().type();
+                    return json_type::object;
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().type();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().type();
                 default:
                     JSONCONS_UNREACHABLE();
                     break;
@@ -1477,10 +1511,10 @@ namespace jsoncons {
             // as defined in 11.4-25 of the Standard.
             switch(storage_kind())
             {
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().tag();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().tag();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().tag();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().tag();
                 default:
                     return common_.tag_;
             }
@@ -1496,10 +1530,10 @@ namespace jsoncons {
                     return 0;
                 case json_storage_kind::object:
                     return cast<object_storage>().value().size();
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().size();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().size();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().size();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().size();
                 default:
                     return 0;
             }
@@ -1507,64 +1541,116 @@ namespace jsoncons {
 
         string_view_type as_string_view() const
         {
+           auto result = try_as_string_view();
+           if (!result)
+           {
+               JSONCONS_THROW(conv_error(result.error().code()));
+           }
+           return *result;
+        }
+
+        conversion_result<string_view_type> try_as_string_view() const
+        {
+            using result_type = conversion_result<string_view_type>;
+
             switch (storage_kind())
             {
                 case json_storage_kind::short_str:
-                    return string_view_type(cast<short_string_storage>().data(),cast<short_string_storage>().length());
+                    return result_type(in_place, cast<short_string_storage>().data(),cast<short_string_storage>().length());
                 case json_storage_kind::long_str:
-                    return string_view_type(cast<long_string_storage>().data(),cast<long_string_storage>().length());
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().as_string_view();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().as_string_view();
+                    return result_type(in_place, cast<long_string_storage>().data(),cast<long_string_storage>().length());
+                case json_storage_kind::const_json_ref:
+                    return result_type(cast<const_json_ref_storage>().value().as_string_view());
+                case json_storage_kind::json_ref:
+                    return result_type(cast<json_ref_storage>().value().as_string_view());
                 default:
-                    JSONCONS_THROW(json_runtime_error<std::domain_error>("Not a string"));
+                   return result_type(jsoncons::unexpect, conv_errc::not_string);
             }
         }
 
-        template <typename BAllocator=std::allocator<uint8_t>>
-        basic_byte_string<BAllocator> as_byte_string() const
+        template <typename T,typename Alloc, typename TempAlloc>
+        typename std::enable_if<ext_traits::is_basic_byte_string<T>::value,conversion_result<T>>::type
+        try_as_byte_string(const allocator_set<Alloc,TempAlloc>& aset) const
         {
-            using byte_string_type = basic_byte_string<BAllocator>;
-            std::error_code ec;
+            using value_type = T;
+            using result_type = conversion_result<value_type>;
 
             switch (storage_kind())
             {
                 case json_storage_kind::short_str:
+                {
+                    value_type bytes = jsoncons::make_obj_using_allocator<value_type>(aset.get_allocator());
+                    const auto& stor = cast<short_string_storage>();
+                    auto res = string_to_bytes(stor.data(), stor.data()+stor.length(), tag(), bytes);
+                    if (JSONCONS_UNLIKELY(res.ec != conv_errc{}))
+                    {
+                        return result_type(jsoncons::unexpect, conv_errc::not_byte_string);
+                    }
+                    return result_type(std::move(bytes));
+                }
                 case json_storage_kind::long_str:
                 {
-                    value_converter<jsoncons::string_view, byte_string_type> converter;
-                    byte_string_type v = converter.convert(as_string_view(),tag(), ec);
-                    if (JSONCONS_UNLIKELY(ec))
+                    value_type bytes = jsoncons::make_obj_using_allocator<value_type>(aset.get_allocator());
+                    const auto& stor = cast<long_string_storage>();
+                    auto res = string_to_bytes(stor.data(), stor.data()+stor.length(), tag(), bytes);
+                    if (JSONCONS_UNLIKELY(res.ec != conv_errc{}))
                     {
-                        JSONCONS_THROW(ser_error(ec));
+                        return result_type(jsoncons::unexpect, conv_errc::not_byte_string);
                     }
-                    return v;
+                    return result_type(std::move(bytes));
                 }
                 case json_storage_kind::byte_str:
-                    return basic_byte_string<BAllocator>(cast<byte_string_storage>().data(),cast<byte_string_storage>().length());
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().as_byte_string();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().as_byte_string();
+                {
+                    auto& bs = cast<byte_string_storage>();
+                    auto val = jsoncons::make_obj_using_allocator<value_type>(aset.get_allocator(), 
+                        bs.data(), bs.length());
+                    return result_type(std::move(val));
+                }
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().template try_as_byte_string<T>(aset);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().template try_as_byte_string<T>(aset);
                 default:
-                    JSONCONS_THROW(json_runtime_error<std::domain_error>("Not a byte string"));
+                    return result_type(jsoncons::unexpect, conv_errc::not_byte_string);
+            }
+        }
+
+        template <typename BytesAlloc=std::allocator<uint8_t>>
+        basic_byte_string<BytesAlloc> as_byte_string() const
+        {
+            auto result = try_as_byte_string<basic_byte_string<BytesAlloc>>(make_alloc_set(BytesAlloc()));
+            if (!result)
+            {
+                JSONCONS_THROW(conv_error(result.error().code()));
+            }
+            return *result;
+        }
+
+        conversion_result<byte_string_view> try_as_byte_string_view() const
+        {
+            using result_type = conversion_result<byte_string_view>;
+
+            switch (storage_kind())
+            {
+                case json_storage_kind::byte_str:
+                    return result_type(in_place, cast<byte_string_storage>().data(),cast<byte_string_storage>().length());
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().try_as_byte_string_view();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().try_as_byte_string_view();
+                default:
+                    return result_type(jsoncons::unexpect, conv_errc::not_byte_string);
             }
         }
 
         byte_string_view as_byte_string_view() const
         {
-            switch (storage_kind())
+            auto result = try_as_byte_string_view();
+            if (!result)
             {
-                case json_storage_kind::byte_str:
-                    return byte_string_view(cast<byte_string_storage>().data(),cast<byte_string_storage>().length());
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().as_byte_string_view();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().as_byte_string_view();
-                default:
-                    JSONCONS_THROW(json_runtime_error<std::domain_error>("Not a byte string"));
+                JSONCONS_THROW(conv_error(result.error().code()));
             }
+            return *result;
         }
 
         int compare(const basic_json& rhs) const noexcept
@@ -1575,22 +1661,22 @@ namespace jsoncons {
             }
             switch (storage_kind())
             {
-                case json_storage_kind::json_const_reference:
+                case json_storage_kind::const_json_ref:
                     switch (rhs.storage_kind())
                     {
-                        case json_storage_kind::json_const_reference:
-                            return cast<json_const_reference_storage>().value().compare(rhs.cast<json_const_reference_storage>().value());
+                        case json_storage_kind::const_json_ref:
+                            return cast<const_json_ref_storage>().value().compare(rhs.cast<const_json_ref_storage>().value());
                         default:
-                            return cast<json_const_reference_storage>().value().compare(rhs);
+                            return cast<const_json_ref_storage>().value().compare(rhs);
                     }
                     break;
-                case json_storage_kind::json_reference:
+                case json_storage_kind::json_ref:
                     switch (rhs.storage_kind())
                     {
-                        case json_storage_kind::json_reference:
-                            return cast<json_reference_storage>().value().compare(rhs.cast<json_reference_storage>().value());
+                        case json_storage_kind::json_ref:
+                            return cast<json_ref_storage>().value().compare(rhs.cast<json_ref_storage>().value());
                         default:
-                            return cast<json_reference_storage>().value().compare(rhs);
+                            return cast<json_ref_storage>().value().compare(rhs);
                     }
                     break;
                 case json_storage_kind::null:
@@ -1602,10 +1688,10 @@ namespace jsoncons {
                             return 0;
                         case json_storage_kind::object:
                             return rhs.empty() ? 0 : -1;
-                        case json_storage_kind::json_const_reference:
-                            return compare(rhs.cast<json_const_reference_storage>().value());
-                        case json_storage_kind::json_reference:
-                            return compare(rhs.cast<json_reference_storage>().value());
+                        case json_storage_kind::const_json_ref:
+                            return compare(rhs.cast<const_json_ref_storage>().value());
+                        case json_storage_kind::json_ref:
+                            return compare(rhs.cast<json_ref_storage>().value());
                         default:
                             return static_cast<int>(storage_kind()) - static_cast<int>(rhs.storage_kind());
                     }
@@ -1615,10 +1701,10 @@ namespace jsoncons {
                     {
                         case json_storage_kind::boolean:
                             return static_cast<int>(cast<bool_storage>().value()) - static_cast<int>(rhs.cast<bool_storage>().value());
-                        case json_storage_kind::json_const_reference:
-                            return compare(rhs.cast<json_const_reference_storage>().value());
-                        case json_storage_kind::json_reference:
-                            return compare(rhs.cast<json_reference_storage>().value());
+                        case json_storage_kind::const_json_ref:
+                            return compare(rhs.cast<const_json_ref_storage>().value());
+                        case json_storage_kind::json_ref:
+                            return compare(rhs.cast<json_ref_storage>().value());
                         default:
                             return static_cast<int>(storage_kind()) - static_cast<int>(rhs.storage_kind());
                     }
@@ -1644,10 +1730,10 @@ namespace jsoncons {
                             double r = static_cast<double>(cast<int64_storage>().value()) - rhs.cast<double_storage>().value();
                             return r == 0.0 ? 0 : (r < 0.0 ? -1 : 1);
                         }
-                        case json_storage_kind::json_const_reference:
-                            return compare(rhs.cast<json_const_reference_storage>().value());
-                        case json_storage_kind::json_reference:
-                            return compare(rhs.cast<json_reference_storage>().value());
+                        case json_storage_kind::const_json_ref:
+                            return compare(rhs.cast<const_json_ref_storage>().value());
+                        case json_storage_kind::json_ref:
+                            return compare(rhs.cast<json_ref_storage>().value());
                         default:
                             return static_cast<int>(storage_kind()) - static_cast<int>(rhs.storage_kind());
                     }
@@ -1672,10 +1758,10 @@ namespace jsoncons {
                             auto r = static_cast<double>(cast<uint64_storage>().value()) - rhs.cast<double_storage>().value();
                             return r == 0 ? 0 : (r < 0.0 ? -1 : 1);
                         }
-                        case json_storage_kind::json_const_reference:
-                            return compare(rhs.cast<json_const_reference_storage>().value());
-                        case json_storage_kind::json_reference:
-                            return compare(rhs.cast<json_reference_storage>().value());
+                        case json_storage_kind::const_json_ref:
+                            return compare(rhs.cast<const_json_ref_storage>().value());
+                        case json_storage_kind::json_ref:
+                            return compare(rhs.cast<json_ref_storage>().value());
                         default:
                             return static_cast<int>(storage_kind()) - static_cast<int>(rhs.storage_kind());
                     }
@@ -1698,17 +1784,25 @@ namespace jsoncons {
                             auto r = cast<double_storage>().value() - rhs.cast<double_storage>().value();
                             return r == 0 ? 0 : (r < 0.0 ? -1 : 1);
                         }
-                        case json_storage_kind::json_const_reference:
-                            return compare(rhs.cast<json_const_reference_storage>().value());
-                        case json_storage_kind::json_reference:
-                            return compare(rhs.cast<json_reference_storage>().value());
+                        case json_storage_kind::const_json_ref:
+                            return compare(rhs.cast<const_json_ref_storage>().value());
+                        case json_storage_kind::json_ref:
+                            return compare(rhs.cast<json_ref_storage>().value());
                         default:
                             if (is_string_storage(rhs.storage_kind()) && is_number_tag(rhs.tag()))
                             {
                                 double val1 = as_double();
                                 double val2 = rhs.as_double();
-                                auto r = val1 - val2;
-                                return r == 0 ? 0 : (r < 0.0 ? -1 : 1);
+                                if (val1 < 0 && val2 >= 0)
+                                {
+                                    return -1;
+                                }
+                                if (val2 < 0 && val1 >= 0)
+                                {
+                                    return 1;
+                                }
+
+                                return val1 == val2 ? 0 : (val1 < val2 ? -1 : 1);
                             }
                             else
                             {
@@ -1738,14 +1832,18 @@ namespace jsoncons {
                                 auto r = val1 - rhs.cast<double_storage>().value();
                                 return r == 0 ? 0 : (r < 0.0 ? -1 : 1);
                             }
-                            case json_storage_kind::json_const_reference:
-                                return compare(rhs.cast<json_const_reference_storage>().value());
-                            case json_storage_kind::json_reference:
-                                return compare(rhs.cast<json_reference_storage>().value());
+                            case json_storage_kind::const_json_ref:
+                                return compare(rhs.cast<const_json_ref_storage>().value());
+                            case json_storage_kind::json_ref:
+                                return compare(rhs.cast<json_ref_storage>().value());
                             default:
-                                if (is_string_storage(rhs.storage_kind()))
+                                if (is_string_storage(rhs.storage_kind()) && is_number_tag(rhs.tag()))
                                 {
                                     double val2 = rhs.as_double();
+                                    if (val1 == val2)
+                                    {
+                                        return 0;
+                                    }
                                     auto r = val1 - val2; 
                                     return r == 0 ? 0 : (r < 0.0 ? -1 : 1);
                                 }
@@ -1764,10 +1862,10 @@ namespace jsoncons {
                                 return as_string_view().compare(rhs.as_string_view());
                             case json_storage_kind::long_str:
                                 return as_string_view().compare(rhs.as_string_view());
-                            case json_storage_kind::json_const_reference:
-                                return compare(rhs.cast<json_const_reference_storage>().value());
-                            case json_storage_kind::json_reference:
-                                return compare(rhs.cast<json_reference_storage>().value());
+                            case json_storage_kind::const_json_ref:
+                                return compare(rhs.cast<const_json_ref_storage>().value());
+                            case json_storage_kind::json_ref:
+                                return compare(rhs.cast<json_ref_storage>().value());
                             default:
                                 return static_cast<int>(storage_kind()) - static_cast<int>(rhs.storage_kind());
                         }
@@ -1780,10 +1878,10 @@ namespace jsoncons {
                         {
                             return as_byte_string_view().compare(rhs.as_byte_string_view());
                         }
-                        case json_storage_kind::json_const_reference:
-                            return compare(rhs.cast<json_const_reference_storage>().value());
-                        case json_storage_kind::json_reference:
-                            return compare(rhs.cast<json_reference_storage>().value());
+                        case json_storage_kind::const_json_ref:
+                            return compare(rhs.cast<const_json_ref_storage>().value());
+                        case json_storage_kind::json_ref:
+                            return compare(rhs.cast<json_ref_storage>().value());
                         default:
                             return static_cast<int>(storage_kind()) - static_cast<int>(rhs.storage_kind());
                     }
@@ -1798,10 +1896,10 @@ namespace jsoncons {
                             else 
                                 return cast<array_storage>().value() < rhs.cast<array_storage>().value() ? -1 : 1;
                         }
-                        case json_storage_kind::json_const_reference:
-                            return compare(rhs.cast<json_const_reference_storage>().value());
-                        case json_storage_kind::json_reference:
-                            return compare(rhs.cast<json_reference_storage>().value());
+                        case json_storage_kind::const_json_ref:
+                            return compare(rhs.cast<const_json_ref_storage>().value());
+                        case json_storage_kind::json_ref:
+                            return compare(rhs.cast<json_ref_storage>().value());
                         default:
                             return static_cast<int>(storage_kind()) - static_cast<int>(rhs.storage_kind());
                     }
@@ -1818,10 +1916,10 @@ namespace jsoncons {
                             else 
                                 return cast<object_storage>().value() < rhs.cast<object_storage>().value() ? -1 : 1;
                         }
-                        case json_storage_kind::json_const_reference:
-                            return compare(rhs.cast<json_const_reference_storage>().value());
-                        case json_storage_kind::json_reference:
-                            return compare(rhs.cast<json_reference_storage>().value());
+                        case json_storage_kind::const_json_ref:
+                            return compare(rhs.cast<const_json_ref_storage>().value());
+                        case json_storage_kind::json_ref:
+                            return compare(rhs.cast<json_ref_storage>().value());
                         default:
                             return static_cast<int>(storage_kind()) - static_cast<int>(rhs.storage_kind());
                     }
@@ -1861,8 +1959,8 @@ namespace jsoncons {
                     case json_storage_kind::byte_str: swap_l<byte_string_storage>(other); break;
                     case json_storage_kind::array: swap_l<array_storage>(other); break;
                     case json_storage_kind::object: swap_l<object_storage>(other); break;
-                    case json_storage_kind::json_const_reference: swap_l<json_const_reference_storage>(other); break;
-                    case json_storage_kind::json_reference: swap_l<json_reference_storage>(other); break;
+                    case json_storage_kind::const_json_ref: swap_l<const_json_ref_storage>(other); break;
+                    case json_storage_kind::json_ref: swap_l<json_ref_storage>(other); break;
                     default:
                         JSONCONS_UNREACHABLE();
                         break;
@@ -1873,8 +1971,8 @@ namespace jsoncons {
 
         template <typename Source>
         static
-         typename std::enable_if<extension_traits::is_sequence_of<Source,char_type>::value,basic_json>::type
-            parse(const Source& source, 
+        typename std::enable_if<ext_traits::is_string_view_of<Source,char_type>::value,basic_json>::type
+        parse(const Source& source, 
               const basic_json_decode_options<char_type>& options = basic_json_options<char_type>())
         {
             json_decoder<basic_json> decoder;
@@ -1890,21 +1988,21 @@ namespace jsoncons {
             parser.parse_some(decoder);
             parser.finish_parse(decoder);
             parser.check_done();
-            if (!decoder.is_valid())
+            if (JSONCONS_UNLIKELY(!decoder.is_valid()))
             {
                 JSONCONS_THROW(ser_error(json_errc::source_error, "Failed to parse json string"));
             }
             return decoder.get_result();
         }
 
-        template <typename Source,typename TempAllocator >
+        template <typename Source,typename TempAlloc >
         static
-         typename std::enable_if<extension_traits::is_sequence_of<Source,char_type>::value,basic_json>::type
-            parse(const allocator_set<allocator_type,TempAllocator>& alloc_set, const Source& source, 
+        typename std::enable_if<ext_traits::is_string_view_of<Source,char_type>::value,basic_json>::type
+            parse(const allocator_set<allocator_type,TempAlloc>& aset, const Source& source, 
               const basic_json_decode_options<char_type>& options = basic_json_options<char_type>())
         {
-            json_decoder<basic_json> decoder(alloc_set.get_allocator(), alloc_set.get_temp_allocator());
-            basic_json_parser<char_type,TempAllocator> parser(options, alloc_set.get_temp_allocator());
+            json_decoder<basic_json> decoder(aset.get_allocator(), aset.get_temp_allocator());
+            basic_json_parser<char_type,TempAlloc> parser(options, aset.get_temp_allocator());
 
             auto r = unicode_traits::detect_encoding_from_bom(source.data(), source.size());
             if (!(r.encoding == unicode_traits::encoding_kind::utf8 || r.encoding == unicode_traits::encoding_kind::undetected))
@@ -1916,7 +2014,7 @@ namespace jsoncons {
             parser.parse_some(decoder);
             parser.finish_parse(decoder);
             parser.check_done();
-            if (!decoder.is_valid())
+            if (JSONCONS_UNLIKELY(!decoder.is_valid()))
             {
                 JSONCONS_THROW(ser_error(json_errc::source_error, "Failed to parse json string"));
             }
@@ -1935,19 +2033,19 @@ namespace jsoncons {
             return parse(jsoncons::basic_string_view<char_type>(source), options);
         }
 
-        template <typename TempAllocator >
-        static basic_json parse(const allocator_set<allocator_type,TempAllocator>& alloc_set, const char_type* source, 
+        template <typename TempAlloc >
+        static basic_json parse(const allocator_set<allocator_type,TempAlloc>& aset, const char_type* source, 
             const basic_json_decode_options<char_type>& options = basic_json_options<char_type>())
         {
-            return parse(alloc_set, jsoncons::basic_string_view<char_type>(source), options);
+            return parse(aset, jsoncons::basic_string_view<char_type>(source), options);
         }
 
-        template <typename TempAllocator >
-        static basic_json parse(const allocator_set<allocator_type,TempAllocator>& alloc_set, 
+        template <typename TempAlloc >
+        static basic_json parse(const allocator_set<allocator_type,TempAlloc>& aset, 
             const char_type* str, std::size_t length,
             const basic_json_decode_options<char_type>& options = basic_json_options<char_type>())
         {
-            return parse(alloc_set, jsoncons::basic_string_view<char_type>(str, length), options);
+            return parse(aset, jsoncons::basic_string_view<char_type>(str, length), options);
         }
 
         // from stream
@@ -1959,22 +2057,22 @@ namespace jsoncons {
             basic_json_reader<char_type,stream_source<char_type>,Allocator> reader(is, decoder, options);
             reader.read_next();
             reader.check_done();
-            if (!decoder.is_valid())
+            if (JSONCONS_UNLIKELY(!decoder.is_valid()))
             {
                 JSONCONS_THROW(ser_error(json_errc::source_error, "Failed to parse json stream"));
             }
             return decoder.get_result();
         }
 
-        template <typename TempAllocator >
-        static basic_json parse(const allocator_set<allocator_type,TempAllocator>& alloc_set, std::basic_istream<char_type>& is, 
+        template <typename TempAlloc >
+        static basic_json parse(const allocator_set<allocator_type,TempAlloc>& aset, std::basic_istream<char_type>& is, 
             const basic_json_decode_options<char_type>& options = basic_json_options<CharT>())
         {
-            json_decoder<basic_json> decoder(alloc_set.get_allocator(), alloc_set.get_temp_allocator());
-            basic_json_reader<char_type,stream_source<char_type>,Allocator> reader(is, decoder, options, alloc_set.get_temp_allocator());
+            json_decoder<basic_json> decoder(aset.get_allocator(), aset.get_temp_allocator());
+            basic_json_reader<char_type,stream_source<char_type>,Allocator> reader(is, decoder, options, aset.get_temp_allocator());
             reader.read_next();
             reader.check_done();
-            if (!decoder.is_valid())
+            if (JSONCONS_UNLIKELY(!decoder.is_valid()))
             {
                 JSONCONS_THROW(ser_error(json_errc::source_error, "Failed to parse json stream"));
             }
@@ -1992,24 +2090,24 @@ namespace jsoncons {
                 std::forward<InputIt>(last)), decoder, options);
             reader.read_next();
             reader.check_done();
-            if (!decoder.is_valid())
+            if (JSONCONS_UNLIKELY(!decoder.is_valid()))
             {
                 JSONCONS_THROW(ser_error(json_errc::source_error, "Failed to parse json from iterator pair"));
             }
             return decoder.get_result();
         }
 
-        template <typename InputIt,typename TempAllocator >
-        static basic_json parse(const allocator_set<allocator_type,TempAllocator>& alloc_set, InputIt first, InputIt last, 
+        template <typename InputIt,typename TempAlloc >
+        static basic_json parse(const allocator_set<allocator_type,TempAlloc>& aset, InputIt first, InputIt last, 
                                 const basic_json_decode_options<char_type>& options = basic_json_options<CharT>())
         {
-            json_decoder<basic_json> decoder(alloc_set.get_allocator(), alloc_set.get_temp_allocator());
+            json_decoder<basic_json> decoder(aset.get_allocator(), aset.get_temp_allocator());
             basic_json_reader<char_type,iterator_source<InputIt>,Allocator> reader(iterator_source<InputIt>(std::forward<InputIt>(first),
                 std::forward<InputIt>(last)), 
-                decoder, options, alloc_set.get_temp_allocator());
+                decoder, options, aset.get_temp_allocator());
             reader.read_next();
             reader.check_done();
-            if (!decoder.is_valid())
+            if (JSONCONS_UNLIKELY(!decoder.is_valid()))
             {
                 JSONCONS_THROW(ser_error(json_errc::source_error, "Failed to parse json from iterator pair"));
             }
@@ -2039,7 +2137,7 @@ namespace jsoncons {
             basic_json_reader<char_type,stream_source<char_type>> reader(is, decoder, options, err_handler);
             reader.read_next();
             reader.check_done();
-            if (!decoder.is_valid())
+            if (JSONCONS_UNLIKELY(!decoder.is_valid()))
             {
                 JSONCONS_THROW(ser_error(json_errc::source_error, "Failed to parse json stream"));
             }
@@ -2060,7 +2158,7 @@ namespace jsoncons {
             basic_json_reader<char_type,iterator_source<InputIt>> reader(iterator_source<InputIt>(std::forward<InputIt>(first),std::forward<InputIt>(last)), decoder, options, err_handler);
             reader.read_next();
             reader.check_done();
-            if (!decoder.is_valid())
+            if (JSONCONS_UNLIKELY(!decoder.is_valid()))
             {
                 JSONCONS_THROW(ser_error(json_errc::source_error, "Failed to parse json from iterator pair"));
             }
@@ -2069,7 +2167,7 @@ namespace jsoncons {
 
         template <typename Source>
         static
-        typename std::enable_if<extension_traits::is_sequence_of<Source,char_type>::value,basic_json>::type
+        typename std::enable_if<ext_traits::is_string_view_of<Source,char_type>::value,basic_json>::type
         parse(const Source& source, 
               const basic_json_decode_options<char_type>& options, 
               std::function<bool(json_errc,const ser_context&)> err_handler)
@@ -2087,7 +2185,7 @@ namespace jsoncons {
             parser.parse_some(decoder);
             parser.finish_parse(decoder);
             parser.check_done();
-            if (!decoder.is_valid())
+            if (JSONCONS_UNLIKELY(!decoder.is_valid()))
             {
                 JSONCONS_THROW(ser_error(json_errc::source_error, "Failed to parse json string"));
             }
@@ -2096,7 +2194,7 @@ namespace jsoncons {
 
         template <typename Source>
         static
-        typename std::enable_if<extension_traits::is_sequence_of<Source,char_type>::value,basic_json>::type
+        typename std::enable_if<ext_traits::is_string_view_of<Source,char_type>::value,basic_json>::type
         parse(const Source& source, 
             std::function<bool(json_errc,const ser_context&)> err_handler)
         {
@@ -2115,9 +2213,9 @@ namespace jsoncons {
             return basic_json(array());
         }
 
-        static basic_json make_array(const array& alloc)
+        static basic_json make_array(const array& a)
         {
-            return basic_json(alloc);
+            return basic_json(a);
         }
 
         static basic_json make_array(const array& a, allocator_type alloc)
@@ -2224,7 +2322,13 @@ namespace jsoncons {
             construct<object_storage>(ptr, tag);
         }
 
-        explicit basic_json(json_object_arg_t, const Allocator& alloc = Allocator()) 
+        explicit basic_json(json_object_arg_t) 
+        {
+            auto ptr = create_object(Allocator{});
+            construct<object_storage>(ptr, semantic_tag::none);
+        }
+
+        basic_json(json_object_arg_t, const Allocator& alloc) 
         {
             auto ptr = create_object(alloc);
             construct<object_storage>(ptr, semantic_tag::none);
@@ -2233,8 +2337,17 @@ namespace jsoncons {
         template <typename InputIt>
         basic_json(json_object_arg_t, 
                    InputIt first, InputIt last, 
-                   semantic_tag tag = semantic_tag::none,
-                   const Allocator& alloc = Allocator()) 
+                   semantic_tag tag = semantic_tag::none) 
+        {
+            auto ptr = create_object(Allocator(), first, last);
+            construct<object_storage>(ptr, tag);
+        }
+
+        template <typename InputIt>
+        basic_json(json_object_arg_t, 
+                   InputIt first, InputIt last, 
+                   semantic_tag tag,
+                   const Allocator& alloc) 
         {
             auto ptr = create_object(alloc, first, last);
             construct<object_storage>(ptr, tag);
@@ -2242,30 +2355,57 @@ namespace jsoncons {
 
         basic_json(json_object_arg_t, 
                    std::initializer_list<std::pair<std::basic_string<char_type>,basic_json>> init, 
-                   semantic_tag tag = semantic_tag::none, 
-                   const Allocator& alloc = Allocator()) 
+                   semantic_tag tag = semantic_tag::none) 
         {
-            //construct<object_storage>(object(init,alloc), tag);
+            auto ptr = create_object(Allocator(), init);
+            construct<object_storage>(ptr, tag);
+        }
+
+        basic_json(json_object_arg_t, 
+                   std::initializer_list<std::pair<std::basic_string<char_type>,basic_json>> init, 
+                   semantic_tag tag, 
+                   const Allocator& alloc) 
+        {
             auto ptr = create_object(alloc, init);
             construct<object_storage>(ptr, tag);
         }
 
-        explicit basic_json(json_array_arg_t, const Allocator& alloc = Allocator()) 
+        explicit basic_json(json_array_arg_t) 
+        {
+            auto ptr = create_array(Allocator{});
+            construct<array_storage>(ptr, semantic_tag::none);
+        }
+
+        basic_json(json_array_arg_t, const Allocator& alloc) 
         {
             auto ptr = create_array(alloc);
             construct<array_storage>(ptr, semantic_tag::none);
         }
 
         basic_json(json_array_arg_t, std::size_t count, const basic_json& value,
-            semantic_tag tag = semantic_tag::none, const Allocator& alloc = Allocator()) 
+            semantic_tag tag = semantic_tag::none) 
+        {
+            auto ptr = create_array(Allocator(), count, value);
+            construct<array_storage>(ptr, tag);
+        }
+
+        basic_json(json_array_arg_t, std::size_t count, const basic_json& value,
+            semantic_tag tag, const Allocator& alloc) 
         {
             auto ptr = create_array(alloc, count, value);
             construct<array_storage>(ptr, tag);
         }
 
         basic_json(json_array_arg_t, 
+            semantic_tag tag) 
+        {
+            auto ptr = create_array(Allocator());
+            construct<array_storage>(ptr, tag);
+        }
+
+        basic_json(json_array_arg_t, 
             semantic_tag tag, 
-            const Allocator& alloc = Allocator()) 
+            const Allocator& alloc) 
         {
             auto ptr = create_array(alloc);
             construct<array_storage>(ptr, tag);
@@ -2274,8 +2414,17 @@ namespace jsoncons {
         template <typename InputIt>
         basic_json(json_array_arg_t, 
                    InputIt first, InputIt last, 
-                   semantic_tag tag = semantic_tag::none, 
-                   const Allocator& alloc = Allocator()) 
+                   semantic_tag tag = semantic_tag::none) 
+        {
+            auto ptr = create_array(Allocator(), first, last);
+            construct<array_storage>(ptr, tag);
+        }
+
+        template <typename InputIt>
+        basic_json(json_array_arg_t, 
+                   InputIt first, InputIt last, 
+                   semantic_tag tag, 
+                   const Allocator& alloc) 
         {
             auto ptr = create_array(alloc, first, last);
             construct<array_storage>(ptr, tag);
@@ -2283,14 +2432,22 @@ namespace jsoncons {
 
         basic_json(json_array_arg_t, 
                    std::initializer_list<basic_json> init, 
-                   semantic_tag tag = semantic_tag::none, 
-                   const Allocator& alloc = Allocator()) 
+                   semantic_tag tag = semantic_tag::none) 
+        {
+            auto ptr = create_array(Allocator(), init);
+            construct<array_storage>(ptr, tag);
+        }
+
+        basic_json(json_array_arg_t, 
+                   std::initializer_list<basic_json> init, 
+                   semantic_tag tag, 
+                   const Allocator& alloc) 
         {
             auto ptr = create_array(alloc, init);
             construct<array_storage>(ptr, tag);
         }
 
-        basic_json(json_const_pointer_arg_t, const basic_json* ptr) noexcept 
+        basic_json(const_json_ptr_arg_t, const basic_json* ptr) noexcept 
         {
             if (ptr == nullptr)
             {
@@ -2298,11 +2455,11 @@ namespace jsoncons {
             }
             else
             {
-                construct<json_const_reference_storage>(*ptr);
+                construct<const_json_ref_storage>(*ptr);
             }
         }
 
-        basic_json(json_pointer_arg_t, basic_json* ptr) noexcept 
+        basic_json(json_ptr_arg_t, basic_json* ptr) noexcept 
         {
             if (ptr == nullptr)
             {
@@ -2310,15 +2467,20 @@ namespace jsoncons {
             }
             else
             {
-                construct<json_reference_storage>(*ptr);
+                construct<json_ref_storage>(*ptr);
             }
         }
-
         basic_json(const array& val, semantic_tag tag = semantic_tag::none)
         {
             auto ptr = create_array(
                 std::allocator_traits<Allocator>::select_on_container_copy_construction(val.get_allocator()), 
                 val);
+            construct<array_storage>(ptr, tag);
+        }
+
+        basic_json(const array& val, semantic_tag tag, allocator_type alloc)
+        {
+            auto ptr = create_array(alloc, val);
             construct<array_storage>(ptr, tag);
         }
 
@@ -2337,6 +2499,12 @@ namespace jsoncons {
             construct<object_storage>(ptr, tag);
         }
 
+        basic_json(const object& val, semantic_tag tag, allocator_type alloc)
+        {
+            auto ptr = create_object(alloc, val);
+            construct<object_storage>(ptr, tag);
+        }
+
         basic_json(object&& val, semantic_tag tag = semantic_tag::none)
         {
             auto alloc = val.get_allocator();
@@ -2344,37 +2512,46 @@ namespace jsoncons {
             construct<object_storage>(ptr, tag);
         }
 
-        template <typename T,
-                  class = typename std::enable_if<!extension_traits::is_basic_json<T>::value>::type>
+        template <typename T>
         basic_json(const T& val)
-            : basic_json(json_type_traits<basic_json,T>::to_json(val))
+            : basic_json(reflect::json_traits<basic_json,T>::to_json(make_alloc_set(), val))
         {
         }
 
-        template <typename T,
-                  class = typename std::enable_if<!extension_traits::is_basic_json<T>::value>::type>
+        template <typename T>
         basic_json(const T& val, const Allocator& alloc)
-            : basic_json(json_type_traits<basic_json,T>::to_json(val,alloc))
+            : basic_json(reflect::json_traits<basic_json,T>::to_json(make_alloc_set(alloc), val))
         {
         }
 
-        basic_json(const string_type& s)
-            : basic_json(s.data(), s.size(), semantic_tag::none, s.get_allocator())
+        template <typename SAlloc>
+        basic_json(const std::basic_string<char_type,std::char_traits<char_type>,SAlloc>& s, 
+            semantic_tag tag = semantic_tag::none)
+            : basic_json(s.data(), s.size(), tag, Allocator())
         {
         }
 
-        basic_json(const string_view_type& s, const allocator_type& alloc = allocator_type())
+        template <typename SAlloc>
+        basic_json(const std::basic_string<char_type, std::char_traits<char_type>, SAlloc>& s, 
+            const allocator_type& alloc)
             : basic_json(s.data(), s.size(), semantic_tag::none, alloc)
         {
         }
 
-        basic_json(const string_type& s, semantic_tag tag)
-            : basic_json(s.data(), s.size(), tag, s.get_allocator())
+        template <typename SAlloc>
+        basic_json(const std::basic_string<char_type, std::char_traits<char_type>, SAlloc>& s, 
+            semantic_tag tag, const allocator_type& alloc)
+            : basic_json(s.data(), s.size(), tag, alloc)
         {
         }
 
-        basic_json(const string_type& s, semantic_tag tag, const allocator_type& alloc)
-            : basic_json(s.data(), s.size(), tag, alloc)
+        basic_json(const string_view_type& s, semantic_tag tag = semantic_tag::none)
+            : basic_json(s.data(), s.size(), tag, allocator_type())
+        {
+        }
+
+        basic_json(const string_view_type& s, const allocator_type& alloc)
+            : basic_json(s.data(), s.size(), semantic_tag::none, alloc)
         {
         }
 
@@ -2394,16 +2571,8 @@ namespace jsoncons {
         }
 
         basic_json(const char_type* s, std::size_t length, semantic_tag tag = semantic_tag::none)
+            : basic_json(s, length, tag, Allocator())
         {
-            if (length <= short_string_storage::max_length)
-            {
-                construct<short_string_storage>(s, static_cast<uint8_t>(length), tag);
-            }
-            else
-            {
-                auto ptr = create_long_string(allocator_type{}, s, length);
-                construct<long_string_storage>(ptr, tag);
-            }
         }
 
         basic_json(const char_type* s, std::size_t length, semantic_tag tag, const Allocator& alloc)
@@ -2441,24 +2610,24 @@ namespace jsoncons {
 
         template <typename IntegerType>
         basic_json(IntegerType val, semantic_tag tag, 
-                   typename std::enable_if<extension_traits::is_unsigned_integer<IntegerType>::value && sizeof(IntegerType) <= sizeof(uint64_t), int>::type = 0)
+                   typename std::enable_if<ext_traits::is_unsigned_integer<IntegerType>::value && sizeof(IntegerType) <= sizeof(uint64_t), int>::type = 0)
         {
             construct<uint64_storage>(val, tag);
         }
 
         template <typename IntegerType>
         basic_json(IntegerType val, semantic_tag tag, Allocator, 
-                   typename std::enable_if<extension_traits::is_unsigned_integer<IntegerType>::value && sizeof(IntegerType) <= sizeof(uint64_t), int>::type = 0)
+                   typename std::enable_if<ext_traits::is_unsigned_integer<IntegerType>::value && sizeof(IntegerType) <= sizeof(uint64_t), int>::type = 0)
         {
             construct<uint64_storage>(val, tag);
         }
 
         template <typename IntegerType>
         basic_json(IntegerType val, semantic_tag, const Allocator& alloc = Allocator(),
-                   typename std::enable_if<extension_traits::is_unsigned_integer<IntegerType>::value && sizeof(uint64_t) < sizeof(IntegerType), int>::type = 0)
+                   typename std::enable_if<ext_traits::is_unsigned_integer<IntegerType>::value && sizeof(uint64_t) < sizeof(IntegerType), int>::type = 0)
         {
             std::basic_string<CharT> s;
-            jsoncons::detail::from_integer(val, s);
+            jsoncons::from_integer(val, s);
             if (s.length() <= short_string_storage::max_length)
             {
                 construct<short_string_storage>(s.data(), static_cast<uint8_t>(s.length()), semantic_tag::bigint);
@@ -2472,24 +2641,41 @@ namespace jsoncons {
 
         template <typename IntegerType>
         basic_json(IntegerType val, semantic_tag tag,
-                   typename std::enable_if<extension_traits::is_signed_integer<IntegerType>::value && sizeof(IntegerType) <= sizeof(int64_t),int>::type = 0)
+                   typename std::enable_if<ext_traits::is_signed_integer<IntegerType>::value && sizeof(IntegerType) <= sizeof(int64_t),int>::type = 0)
         {
             construct<int64_storage>(val, tag);
         }
 
         template <typename IntegerType>
         basic_json(IntegerType val, semantic_tag tag, Allocator,
-                   typename std::enable_if<extension_traits::is_signed_integer<IntegerType>::value && sizeof(IntegerType) <= sizeof(int64_t),int>::type = 0)
+                   typename std::enable_if<ext_traits::is_signed_integer<IntegerType>::value && sizeof(IntegerType) <= sizeof(int64_t),int>::type = 0)
         {
             construct<int64_storage>(val, tag);
         }
 
         template <typename IntegerType>
-        basic_json(IntegerType val, semantic_tag, const Allocator& alloc = Allocator(),
-                   typename std::enable_if<extension_traits::is_signed_integer<IntegerType>::value && sizeof(int64_t) < sizeof(IntegerType),int>::type = 0)
+        basic_json(IntegerType val, semantic_tag,
+                   typename std::enable_if<ext_traits::is_signed_integer<IntegerType>::value && sizeof(int64_t) < sizeof(IntegerType),int>::type = 0)
         {
             std::basic_string<CharT> s;
-            jsoncons::detail::from_integer(val, s);
+            jsoncons::from_integer(val, s);
+            if (s.length() <= short_string_storage::max_length)
+            {
+                construct<short_string_storage>(s.data(), static_cast<uint8_t>(s.length()), semantic_tag::bigint);
+            }
+            else
+            {
+                auto ptr = create_long_string(Allocator(), s.data(), s.length());
+                construct<long_string_storage>(ptr, semantic_tag::bigint);
+            }
+        }
+
+        template <typename IntegerType>
+        basic_json(IntegerType val, semantic_tag, const Allocator& alloc,
+                   typename std::enable_if<ext_traits::is_signed_integer<IntegerType>::value && sizeof(int64_t) < sizeof(IntegerType),int>::type = 0)
+        {
+            std::basic_string<CharT> s;
+            jsoncons::from_integer(val, s);
             if (s.length() <= short_string_storage::max_length)
             {
                 construct<short_string_storage>(s.data(), static_cast<uint8_t>(s.length()), semantic_tag::bigint);
@@ -2521,33 +2707,67 @@ namespace jsoncons {
             construct<bool_storage>(val,tag);
         }
 
-        basic_json(const string_view_type& sv, semantic_tag tag, const allocator_type& alloc = allocator_type())
+        basic_json(const string_view_type& sv, semantic_tag tag, const allocator_type& alloc)
             : basic_json(sv.data(), sv.length(), tag, alloc)
         {
         }
 
-        template <typename Source>
-        basic_json(byte_string_arg_t, const Source& source, 
+        template <typename BytesViewLike>
+        basic_json(byte_string_arg_t, const BytesViewLike& source, 
                    semantic_tag tag = semantic_tag::none,
-                   const Allocator& alloc = Allocator(),
-                   typename std::enable_if<extension_traits::is_byte_sequence<Source>::value,int>::type = 0)
+                   typename std::enable_if<ext_traits::is_bytes_view_like<BytesViewLike>::value,int>::type = 0)
         {
             auto bytes = jsoncons::span<const uint8_t>(reinterpret_cast<const uint8_t*>(source.data()), source.size());
             
+            auto ptr = create_byte_string(Allocator(), bytes.data(), bytes.size(), 0);
+            construct<byte_string_storage>(ptr, tag);
+        }
+
+        template <typename BytesViewLike>
+        basic_json(byte_string_arg_t, const BytesViewLike& source, 
+                   semantic_tag tag,
+                   const Allocator& alloc,
+                   typename std::enable_if<ext_traits::is_bytes_view_like<BytesViewLike>::value,int>::type = 0)
+        {
+            auto bytes = jsoncons::span<const uint8_t>(reinterpret_cast<const uint8_t*>(source.data()), source.size());
+
             auto ptr = create_byte_string(alloc, bytes.data(), bytes.size(), 0);
             construct<byte_string_storage>(ptr, tag);
         }
 
-        template <typename Source>
-        basic_json(byte_string_arg_t, const Source& source, 
-                   uint64_t ext_tag,
-                   const Allocator& alloc = Allocator(),
-                   typename std::enable_if<extension_traits::is_byte_sequence<Source>::value,int>::type = 0)
+        template <typename BytesViewLike>
+        basic_json(byte_string_arg_t, const BytesViewLike& source, 
+                   uint64_t raw_tag,
+                   typename std::enable_if<ext_traits::is_bytes_view_like<BytesViewLike>::value,int>::type = 0)
         {
             auto bytes = jsoncons::span<const uint8_t>(reinterpret_cast<const uint8_t*>(source.data()), source.size());
 
-            auto ptr = create_byte_string(alloc, bytes.data(), bytes.size(), ext_tag);
+            auto ptr = create_byte_string(Allocator(), bytes.data(), bytes.size(), raw_tag);
             construct<byte_string_storage>(ptr, semantic_tag::ext);
+        }
+
+        template <typename BytesViewLike>
+        basic_json(byte_string_arg_t, const BytesViewLike& source, 
+                   uint64_t raw_tag,
+                   const Allocator& alloc,
+                   typename std::enable_if<ext_traits::is_bytes_view_like<BytesViewLike>::value,int>::type = 0)
+        {
+            auto bytes = jsoncons::span<const uint8_t>(reinterpret_cast<const uint8_t*>(source.data()), source.size());
+
+            auto ptr = create_byte_string(alloc, bytes.data(), bytes.size(), raw_tag);
+            construct<byte_string_storage>(ptr, semantic_tag::ext);
+        }
+
+        template <typename InputIterator>
+        basic_json(InputIterator first, InputIterator last)
+            : basic_json(json_array_arg,first,last,Allocator())
+        {
+        }
+
+        template <typename InputIterator>
+        basic_json(InputIterator first, InputIterator last, const Allocator& alloc)
+            : basic_json(json_array_arg,first,last,alloc)
+        {
         }
 
         ~basic_json() noexcept
@@ -2558,7 +2778,7 @@ namespace jsoncons {
         template <typename T>
         basic_json& operator=(const T& val)
         {
-            *this = json_type_traits<basic_json,T>::to_json(val);
+            *this = reflect::json_traits<basic_json,T>::to_json(make_alloc_set(), val);
             return *this;
         }
 
@@ -2570,12 +2790,34 @@ namespace jsoncons {
 
         basic_json& operator[](std::size_t i)
         {
-            return at(i);
+            switch (storage_kind())
+            {
+                case json_storage_kind::array:
+                    return cast<array_storage>().value().data()[i];
+                case json_storage_kind::object:
+                    return cast<object_storage>().value().data()[i].value();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().operator[](i);
+                default:
+                    JSONCONS_THROW(json_runtime_error<std::domain_error>("Index on non-array value not supported"));
+            }
         }
 
         const basic_json& operator[](std::size_t i) const
         {
-            return at(i);
+            switch (storage_kind())
+            {
+                case json_storage_kind::array:
+                    return cast<array_storage>().value().data()[i];
+                case json_storage_kind::object:
+                    return cast<object_storage>().value().data()[i].value();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().operator[](i);
+                case json_storage_kind::const_json_ref:
+                    return cast<json_ref_storage>().value().operator[](i);
+                default:
+                    JSONCONS_THROW(json_runtime_error<std::domain_error>("Index on non-array value not supported"));
+            }
         }
 
         basic_json& operator[](const string_view_type& key)
@@ -2597,8 +2839,8 @@ namespace jsoncons {
                     }
                     break;
                 }
-                case json_storage_kind::json_reference: 
-                    return cast<json_reference_storage>().value()[key];
+                case json_storage_kind::json_ref: 
+                    return cast<json_ref_storage>().value()[key];
                 default:
                     JSONCONS_THROW(not_an_object(key.data(),key.length()));
             }               
@@ -2625,20 +2867,33 @@ namespace jsoncons {
                     }
                     break;
                 }
-                case json_storage_kind::json_const_reference: 
-                    return cast<json_const_reference_storage>().value().at(key);
-                case json_storage_kind::json_reference: 
-                    return cast<json_reference_storage>().value()[key];
+                case json_storage_kind::const_json_ref: 
+                    return cast<const_json_ref_storage>().value().at(key);
+                case json_storage_kind::json_ref: 
+                    return cast<json_ref_storage>().value()[key];
                 default:
                     JSONCONS_THROW(not_an_object(key.data(),key.length()));
             }
         }
 
         template <typename CharContainer>
-        typename std::enable_if<extension_traits::is_back_insertable_char_container<CharContainer>::value>::type
+        typename std::enable_if<ext_traits::is_back_insertable_char_container<CharContainer>::value>::type
         dump(CharContainer& cont,
-             const basic_json_encode_options<char_type>& options = basic_json_options<CharT>(),
-             indenting indent = indenting::no_indent) const
+             const basic_json_encode_options<char_type>& options = basic_json_options<CharT>()) const
+        {
+            std::error_code ec;
+            dump(cont, options, indenting::no_indent, ec);
+            if (JSONCONS_UNLIKELY(ec))
+            {
+                JSONCONS_THROW(ser_error(ec));
+            }
+        }
+
+        template <typename CharContainer>
+        typename std::enable_if<ext_traits::is_back_insertable_char_container<CharContainer>::value>::type
+        dump(CharContainer& cont,
+             const basic_json_encode_options<char_type>& options,
+             indenting indent) const
         {
             std::error_code ec;
             dump(cont, options, indent, ec);
@@ -2649,7 +2904,7 @@ namespace jsoncons {
         }
 
         template <typename CharContainer>
-        typename std::enable_if<extension_traits::is_back_insertable_char_container<CharContainer>::value>::type
+        typename std::enable_if<ext_traits::is_back_insertable_char_container<CharContainer>::value>::type
         dump_pretty(CharContainer& cont,
             const basic_json_encode_options<char_type>& options = basic_json_options<CharT>()) const
         {
@@ -2662,8 +2917,19 @@ namespace jsoncons {
         }
 
         void dump(std::basic_ostream<char_type>& os, 
-            const basic_json_encode_options<char_type>& options = basic_json_options<CharT>(),
-            indenting indent = indenting::no_indent) const
+            const basic_json_encode_options<char_type>& options = basic_json_options<CharT>()) const
+        {
+            std::error_code ec;
+            dump(os, options, indenting::no_indent, ec);
+            if (JSONCONS_UNLIKELY(ec))
+            {
+                JSONCONS_THROW(ser_error(ec));
+            }
+        }
+
+        void dump(std::basic_ostream<char_type>& os, 
+            const basic_json_encode_options<char_type>& options,
+            indenting indent) const
         {
             std::error_code ec;
             dump(os, options, indent, ec);
@@ -2674,7 +2940,7 @@ namespace jsoncons {
         }
 
         template <typename CharContainer>
-        typename std::enable_if<extension_traits::is_back_insertable_char_container<CharContainer>::value>::type
+        typename std::enable_if<ext_traits::is_back_insertable_char_container<CharContainer>::value>::type
         dump_pretty(CharContainer& cont,
             const basic_json_encode_options<char_type>& options, 
             std::error_code& ec) const
@@ -2684,7 +2950,7 @@ namespace jsoncons {
         }
 
         template <typename CharContainer>
-        typename std::enable_if<extension_traits::is_back_insertable_char_container<CharContainer>::value>::type
+        typename std::enable_if<ext_traits::is_back_insertable_char_container<CharContainer>::value>::type
         dump_pretty(CharContainer& cont, 
             std::error_code& ec) const
         {
@@ -2717,7 +2983,7 @@ namespace jsoncons {
         }
 
         template <typename CharContainer>
-        typename std::enable_if<extension_traits::is_back_insertable_char_container<CharContainer>::value>::type
+        typename std::enable_if<ext_traits::is_back_insertable_char_container<CharContainer>::value>::type
         dump(CharContainer& cont, indenting indent) const
         {
             std::error_code ec;
@@ -2753,7 +3019,7 @@ namespace jsoncons {
 
         // dump
         template <typename CharContainer>
-        typename std::enable_if<extension_traits::is_back_insertable_char_container<CharContainer>::value>::type
+        typename std::enable_if<ext_traits::is_back_insertable_char_container<CharContainer>::value>::type
         dump(CharContainer& cont,
                   const basic_json_encode_options<char_type>& options, 
                   std::error_code& ec) const
@@ -2763,9 +3029,8 @@ namespace jsoncons {
         }
 
         template <typename CharContainer>
-        typename std::enable_if<extension_traits::is_back_insertable_char_container<CharContainer>::value>::type
-        dump(CharContainer& cont, 
-                  std::error_code& ec) const
+        typename std::enable_if<ext_traits::is_back_insertable_char_container<CharContainer>::value>::type
+        dump(CharContainer& cont, std::error_code& ec) const
         {
             basic_compact_json_encoder<char_type,jsoncons::string_sink<CharContainer>> encoder(cont);
             dump(encoder, ec);
@@ -2788,7 +3053,7 @@ namespace jsoncons {
 
         // legacy
         template <typename CharContainer>
-        typename std::enable_if<extension_traits::is_back_insertable_char_container<CharContainer>::value>::type
+        typename std::enable_if<ext_traits::is_back_insertable_char_container<CharContainer>::value>::type
         dump(CharContainer& cont,
                   const basic_json_encode_options<char_type>& options, 
                   indenting indent,
@@ -2805,7 +3070,7 @@ namespace jsoncons {
         }
 
         template <typename CharContainer>
-        typename std::enable_if<extension_traits::is_back_insertable_char_container<CharContainer>::value>::type
+        typename std::enable_if<ext_traits::is_back_insertable_char_container<CharContainer>::value>::type
         dump(CharContainer& cont, 
                   indenting indent,
                   std::error_code& ec) const
@@ -2861,19 +3126,11 @@ namespace jsoncons {
             visitor.flush();
         }
 
-        bool is_null() const noexcept
+        write_result try_dump(basic_json_visitor<char_type>& visitor) const
         {
-            switch (storage_kind())
-            {
-                case json_storage_kind::null:
-                    return true;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().is_null();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_null();
-                default:
-                    return false;
-            }
+            auto r = try_dump_noflush(visitor);
+            visitor.flush();
+            return r;
         }
 
         allocator_type get_default_allocator(std::false_type) const
@@ -2899,8 +3156,8 @@ namespace jsoncons {
                     return cast<array_storage>().get_allocator();
                 case json_storage_kind::object:
                     return cast<object_storage>().get_allocator();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().get_allocator();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().get_allocator();
                 default:
                     return get_default_allocator(typename std::allocator_traits<U>::is_always_equal());
             }
@@ -2914,10 +3171,10 @@ namespace jsoncons {
                 {
                     return cast<byte_string_storage>().ext_tag();
                 }
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().ext_tag();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().ext_tag();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().ext_tag();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().ext_tag();
                 default:
                     return 0;
             }
@@ -2932,10 +3189,10 @@ namespace jsoncons {
                     auto it = cast<object_storage>().value().find(key);
                     return it != cast<object_storage>().value().end();
                 }
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().contains(key);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().contains(key);
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().contains(key);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().contains(key);
                 default:
                     return false;
             }
@@ -2960,10 +3217,10 @@ namespace jsoncons {
                     }
                     return count;
                 }
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().count(key);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().count(key);
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().count(key);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().count(key);
                 default:
                     return 0;
             }
@@ -2972,23 +3229,24 @@ namespace jsoncons {
         template <typename T,typename... Args>
         bool is(Args&&... args) const noexcept
         {
-            return json_type_traits<basic_json,T>::is(*this,std::forward<Args>(args)...);
+            return reflect::json_traits<basic_json,T>::is(*this,std::forward<Args>(args)...);
         }
 
         bool is_string() const noexcept
         {
-            switch (storage_kind())
+            if (is_string_storage(storage_kind()))
             {
-                case json_storage_kind::short_str:
-                case json_storage_kind::long_str:
-                    return true;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().is_string();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_string();
-                default:
-                    return false;
+                return true;
             }
+            if (storage_kind() == json_storage_kind::const_json_ref)
+            {
+                return cast<const_json_ref_storage>().value().is_string();
+            }
+            if (storage_kind() == json_storage_kind::json_ref)
+            {
+                return cast<const_json_ref_storage>().value().is_string();
+            }
+            return false;
         }
 
         bool is_string_view() const noexcept
@@ -3002,10 +3260,10 @@ namespace jsoncons {
             {
                 case json_storage_kind::byte_str:
                     return true;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().is_byte_string();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_byte_string();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().is_byte_string();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().is_byte_string();
                 default:
                     return false;
             }
@@ -3022,12 +3280,11 @@ namespace jsoncons {
             {
                 case json_storage_kind::short_str:
                 case json_storage_kind::long_str:
-                    return jsoncons::detail::is_base10(as_string_view().data(), as_string_view().length());
-                case json_storage_kind::int64:
-                case json_storage_kind::uint64:
-                    return true;
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_bignum();
+                    return is_number_tag(tag());
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().is_bignum();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().is_bignum();
                 default:
                     return false;
             }
@@ -3039,10 +3296,10 @@ namespace jsoncons {
             {
                 case json_storage_kind::boolean:
                     return true;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().is_bool();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_bool();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().is_bool();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().is_bool();
                 default:
                     return false;
             }
@@ -3055,10 +3312,10 @@ namespace jsoncons {
                 case json_storage_kind::empty_object:
                 case json_storage_kind::object:
                     return true;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().is_object();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_object();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().is_object();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().is_object();
                 default:
                     return false;
             }
@@ -3070,10 +3327,10 @@ namespace jsoncons {
             {
                 case json_storage_kind::array:
                     return true;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().is_array();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_array();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().is_array();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().is_array();
                 default:
                     return false;
             }
@@ -3087,10 +3344,10 @@ namespace jsoncons {
                     return true;
                 case json_storage_kind::uint64:
                     return as_integer<uint64_t>() <= static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().is_int64();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_int64();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().is_int64();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().is_int64();
                 default:
                     return false;
             }
@@ -3104,10 +3361,10 @@ namespace jsoncons {
                     return true;
                 case json_storage_kind::int64:
                     return as_integer<int64_t>() >= 0;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().is_uint64();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_uint64();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().is_uint64();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().is_uint64();
                 default:
                     return false;
             }
@@ -3119,10 +3376,10 @@ namespace jsoncons {
             {
                 case json_storage_kind::half_float:
                     return true;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().is_half();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_half();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().is_half();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().is_half();
                 default:
                     return false;
             }
@@ -3134,10 +3391,10 @@ namespace jsoncons {
             {
                 case json_storage_kind::float64:
                     return true;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().is_double();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_double();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().is_double();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().is_double();
                 default:
                     return false;
             }
@@ -3154,13 +3411,11 @@ namespace jsoncons {
                     return true;
                 case json_storage_kind::short_str:
                 case json_storage_kind::long_str:
-                    return tag() == semantic_tag::bigint ||
-                           tag() == semantic_tag::bigdec ||
-                           tag() == semantic_tag::bigfloat;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().is_number();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().is_number();
+                    return is_number_tag(tag());
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().is_number();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().is_number();
                 default:
                     return false;
             }
@@ -3183,10 +3438,10 @@ namespace jsoncons {
                     return true;
                 case json_storage_kind::object:
                     return cast<object_storage>().value().empty();
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().empty();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().empty();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().empty();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().empty();
                 default:
                     return false;
             }
@@ -3200,10 +3455,10 @@ namespace jsoncons {
                     return cast<array_storage>().value().capacity();
                 case json_storage_kind::object:
                     return cast<object_storage>().value().capacity();
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().capacity();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().capacity();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().capacity();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().capacity();
                 default:
                     return 0;
             }
@@ -3241,8 +3496,8 @@ namespace jsoncons {
                     case json_storage_kind::object:
                         cast<object_storage>().value().reserve(n);
                         break;
-                    case json_storage_kind::json_reference:
-                        cast<json_reference_storage>().value().reserve(n);
+                    case json_storage_kind::json_ref:
+                        cast<json_ref_storage>().value().reserve(n);
                         break;
                     default:
                         break;
@@ -3257,8 +3512,8 @@ namespace jsoncons {
                 case json_storage_kind::array:
                     cast<array_storage>().value().resize(n);
                     break;
-                case json_storage_kind::json_reference:
-                    cast<json_reference_storage>().value().resize(n);
+                case json_storage_kind::json_ref:
+                    cast<json_ref_storage>().value().resize(n);
                     break;
                 default:
                     break;
@@ -3273,8 +3528,8 @@ namespace jsoncons {
                 case json_storage_kind::array:
                     cast<array_storage>().value().resize(n, val);
                     break;
-                case json_storage_kind::json_reference:
-                    cast<json_reference_storage>().value().resize(n, val);
+                case json_storage_kind::json_ref:
+                    cast<json_ref_storage>().value().resize(n, val);
                     break;
                 default:
                     break;
@@ -3282,17 +3537,62 @@ namespace jsoncons {
         }
 
         template <typename T>
-        typename std::enable_if<is_json_type_traits_specialized<basic_json,T>::value,T>::type
+        typename std::enable_if<reflect::is_json_traits_specialized<basic_json,T>::value,T>::type
         as() const
         {
-            T val = json_type_traits<basic_json,T>::as(*this);
-            return val;
+            auto r = reflect::json_traits<basic_json,T>::try_as(make_alloc_set(), *this);
+            if (!r)
+            {
+                JSONCONS_THROW(conv_error(r.error().code(), r.error().msg_arg()));
+            }
+            return std::move(r.value());
+        }
+
+        template <typename T, typename Alloc, typename TempAlloc>
+        typename std::enable_if<reflect::is_json_traits_specialized<basic_json,T>::value,T>::type
+        as(const allocator_set<Alloc,TempAlloc>& aset) const
+        {
+            auto r = reflect::json_traits<basic_json,T>::try_as(aset, *this);
+            if (!r)
+            {
+                JSONCONS_THROW(conv_error(r.error().code(), r.error().msg_arg()));
+            }
+            return std::move(r.value());
         }
 
         template <typename T>
-        typename std::enable_if<(!extension_traits::is_string<T>::value && 
-                                 extension_traits::is_back_insertable_byte_container<T>::value) ||
-                                 extension_traits::is_basic_byte_string<T>::value,T>::type
+        typename std::enable_if<reflect::is_json_traits_specialized<basic_json,T>::value,conversion_result<T>>::type
+        try_as() const
+        {
+            return reflect::json_traits<basic_json,T>::try_as(make_alloc_set(), *this);
+        }
+
+        bool is_null() const noexcept
+        {
+            switch (storage_kind())
+            {
+                case json_storage_kind::null:
+                    return true;
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().is_null();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().is_null();
+                default:
+                    return false;
+            }
+        }
+
+        template <typename T, typename Alloc, typename TempAlloc>
+        typename std::enable_if<reflect::is_json_traits_specialized<basic_json,T>::value,conversion_result<T>>::type
+        try_as(const allocator_set<Alloc,TempAlloc>& aset) const
+        {
+            return reflect::json_traits<basic_json,T>::try_as(aset, *this);
+        }
+
+        template <typename T>
+        typename std::enable_if<(!ext_traits::is_string<T>::value && 
+                                 ext_traits::is_back_insertable_byte_container<T>::value) ||
+                                 ext_traits::is_basic_byte_string<T>::value,T>::type
         as(byte_string_arg_t, semantic_tag hint) const
         {
             std::error_code ec;
@@ -3307,23 +3607,25 @@ namespace jsoncons {
                         case semantic_tag::base64:
                         case semantic_tag::base64url:
                         {
-                            value_converter<jsoncons::basic_string_view<char_type>,T> converter;
-                            T v = converter.convert(as_string_view(),tag(), ec);
-                            if (JSONCONS_UNLIKELY(ec))
+                            T v;
+                            auto sv = as_string_view();
+                            auto r = string_to_bytes(sv.begin(), sv.end(), tag(), v);
+                            if (JSONCONS_UNLIKELY(r.ec != conv_errc{}))
                             {
-                                JSONCONS_THROW(ser_error(ec));
+                                JSONCONS_THROW(ser_error(conv_errc::not_byte_string));
                             }
                             return v;
                         }
                         default:
                         {
-                            value_converter<jsoncons::basic_string_view<char_type>, T> converter;
-                            T v = converter.convert(as_string_view(), hint, ec);
-                            if (JSONCONS_UNLIKELY(ec))
+                            T v;
+                            auto sv = as_string_view();
+                            auto r = string_to_bytes(sv.begin(), sv.end(), hint, v);
+                            if (JSONCONS_UNLIKELY(r.ec != conv_errc{}))
                             {
-                                JSONCONS_THROW(ser_error(ec));
+                                JSONCONS_THROW(ser_error(conv_errc::not_byte_string));
                             }
-                            return T(v.begin(),v.end());
+                            return v;
                         }
                         break;
                     }
@@ -3331,10 +3633,10 @@ namespace jsoncons {
                 }
                 case json_storage_kind::byte_str:
                     return T(as_byte_string_view().begin(), as_byte_string_view().end());
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().template as<T>(byte_string_arg, hint);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().template as<T>(byte_string_arg, hint);
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().template as<T>(byte_string_arg, hint);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().template as<T>(byte_string_arg, hint);
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Not a byte string"));
             }
@@ -3350,71 +3652,129 @@ namespace jsoncons {
                     return cast<int64_storage>().value() != 0;
                 case json_storage_kind::uint64:
                     return cast<uint64_storage>().value() != 0;
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().as_bool();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().as_bool();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().as_bool();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().as_bool();
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Not a bool"));
             }
         }
 
-        template <typename IntegerType>
-        IntegerType as_integer() const
+        template <typename T>
+        conversion_result<T> try_as_integer() const
         {
+            using result_type = conversion_result<T>;
+
             switch (storage_kind())
             {
                 case json_storage_kind::short_str:
                 case json_storage_kind::long_str:
                 {
-                    IntegerType val;
-                    auto result = jsoncons::detail::to_integer(as_string_view().data(), as_string_view().length(), val);
+                    T val;
+                    auto result = jsoncons::to_integer<T>(as_string_view().data(), as_string_view().length(), val);
                     if (!result)
                     {
-                        JSONCONS_THROW(json_runtime_error<std::runtime_error>(result.error_code().message()));
+                        return result_type(jsoncons::unexpect, conv_errc::not_integer);
                     }
                     return val;
                 }
                 case json_storage_kind::half_float:
-                    return static_cast<IntegerType>(cast<half_storage>().value());
+                    return result_type(static_cast<T>(cast<half_storage>().value()));
                 case json_storage_kind::float64:
-                    return static_cast<IntegerType>(cast<double_storage>().value());
+                    return result_type(static_cast<T>(cast<double_storage>().value()));
                 case json_storage_kind::int64:
-                    return static_cast<IntegerType>(cast<int64_storage>().value());
+                    return result_type(static_cast<T>(cast<int64_storage>().value()));
                 case json_storage_kind::uint64:
-                    return static_cast<IntegerType>(cast<uint64_storage>().value());
+                    return result_type(static_cast<T>(cast<uint64_storage>().value()));
                 case json_storage_kind::boolean:
-                    return static_cast<IntegerType>(cast<bool_storage>().value() ? 1 : 0);
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().template as_integer<IntegerType>();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().template as_integer<IntegerType>();
+                    return result_type(static_cast<T>(cast<bool_storage>().value() ? 1 : 0));
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().template try_as_integer<T>();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().template try_as_integer<T>();
                 default:
-                    JSONCONS_THROW(json_runtime_error<std::domain_error>("Not an integer"));
+                    return result_type(jsoncons::unexpect, conv_errc::not_integer);
             }
         }
 
-        template <typename IntegerType>
-        typename std::enable_if<extension_traits::is_signed_integer<IntegerType>::value && sizeof(IntegerType) <= sizeof(int64_t),bool>::type
+        template <typename T>
+        T as_integer() const
+        {
+            auto result = try_as_integer<T>();
+            if (!result)
+            {
+                JSONCONS_THROW(conv_error(result.error().code()));
+            }
+            return *result;
+        }
+
+        template <typename T>
+        typename std::enable_if<ext_traits::is_signed_integer<T>::value && sizeof(T) <= sizeof(int64_t),bool>::type
         is_integer() const noexcept
         {
             switch (storage_kind())
             {
                 case json_storage_kind::int64:
-                    return (as_integer<int64_t>() >= (extension_traits::integer_limits<IntegerType>::lowest)()) && (as_integer<int64_t>() <= (extension_traits::integer_limits<IntegerType>::max)());
+                    return (as_integer<int64_t>() >= (ext_traits::integer_limits<T>::lowest)()) && (as_integer<int64_t>() <= (ext_traits::integer_limits<T>::max)());
                 case json_storage_kind::uint64:
-                    return as_integer<uint64_t>() <= static_cast<uint64_t>((extension_traits::integer_limits<IntegerType>::max)());
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().template is_integer<IntegerType>();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().template is_integer<IntegerType>();
+                    return as_integer<uint64_t>() <= static_cast<uint64_t>((ext_traits::integer_limits<T>::max)());
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().template is_integer<T>();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().template is_integer<T>();
+                default:
+                    return false;
+            }
+        }
+
+        template <typename T>
+        typename std::enable_if<ext_traits::is_signed_integer<T>::value && sizeof(int64_t) < sizeof(T),bool>::type
+        is_integer() const noexcept
+        {
+            switch (storage_kind())
+            {
+                case json_storage_kind::short_str:
+                case json_storage_kind::long_str:
+                {
+                    T val;
+                    auto result = jsoncons::to_integer<T>(as_string_view().data(), as_string_view().length(), val);
+                    return result ? true : false;
+                }
+                case json_storage_kind::int64:
+                    return (as_integer<int64_t>() >= (ext_traits::integer_limits<T>::lowest)()) && (as_integer<int64_t>() <= (ext_traits::integer_limits<T>::max)());
+                case json_storage_kind::uint64:
+                    return as_integer<uint64_t>() <= static_cast<uint64_t>((ext_traits::integer_limits<T>::max)());
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().template is_integer<T>();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().template is_integer<T>();
                 default:
                     return false;
             }
         }
 
         template <typename IntegerType>
-        typename std::enable_if<extension_traits::is_signed_integer<IntegerType>::value && sizeof(int64_t) < sizeof(IntegerType),bool>::type
+        typename std::enable_if<ext_traits::is_unsigned_integer<IntegerType>::value && sizeof(IntegerType) <= sizeof(int64_t),bool>::type
+        is_integer() const noexcept
+        {
+            switch (storage_kind())
+            {
+                case json_storage_kind::int64:
+                    return as_integer<int64_t>() >= 0 && static_cast<uint64_t>(as_integer<int64_t>()) <= (ext_traits::integer_limits<IntegerType>::max)();
+                case json_storage_kind::uint64:
+                    return as_integer<uint64_t>() <= (ext_traits::integer_limits<IntegerType>::max)();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().template is_integer<IntegerType>();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().template is_integer<IntegerType>();
+                default:
+                    return false;
+            }
+        }
+
+        template <typename IntegerType>
+        typename std::enable_if<ext_traits::is_unsigned_integer<IntegerType>::value && sizeof(int64_t) < sizeof(IntegerType),bool>::type
         is_integer() const noexcept
         {
             switch (storage_kind())
@@ -3423,145 +3783,155 @@ namespace jsoncons {
                 case json_storage_kind::long_str:
                 {
                     IntegerType val;
-                    auto result = jsoncons::detail::to_integer(as_string_view().data(), as_string_view().length(), val);
+                    auto result = jsoncons::to_integer<IntegerType>(as_string_view().data(), as_string_view().length(), val);
                     return result ? true : false;
                 }
                 case json_storage_kind::int64:
-                    return (as_integer<int64_t>() >= (extension_traits::integer_limits<IntegerType>::lowest)()) && (as_integer<int64_t>() <= (extension_traits::integer_limits<IntegerType>::max)());
+                    return as_integer<int64_t>() >= 0 && static_cast<uint64_t>(as_integer<int64_t>()) <= (ext_traits::integer_limits<IntegerType>::max)();
                 case json_storage_kind::uint64:
-                    return as_integer<uint64_t>() <= static_cast<uint64_t>((extension_traits::integer_limits<IntegerType>::max)());
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().template is_integer<IntegerType>();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().template is_integer<IntegerType>();
+                    return as_integer<uint64_t>() <= (ext_traits::integer_limits<IntegerType>::max)();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().template is_integer<IntegerType>();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().template is_integer<IntegerType>();
                 default:
                     return false;
             }
         }
 
-        template <typename IntegerType>
-        typename std::enable_if<extension_traits::is_unsigned_integer<IntegerType>::value && sizeof(IntegerType) <= sizeof(int64_t),bool>::type
-        is_integer() const noexcept
+        conversion_result<double> try_as_double() const
         {
-            switch (storage_kind())
-            {
-                case json_storage_kind::int64:
-                    return as_integer<int64_t>() >= 0 && static_cast<uint64_t>(as_integer<int64_t>()) <= (extension_traits::integer_limits<IntegerType>::max)();
-                case json_storage_kind::uint64:
-                    return as_integer<uint64_t>() <= (extension_traits::integer_limits<IntegerType>::max)();
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().template is_integer<IntegerType>();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().template is_integer<IntegerType>();
-                default:
-                    return false;
-            }
-        }
+            using result_type = conversion_result<double>;
 
-        template <typename IntegerType>
-        typename std::enable_if<extension_traits::is_unsigned_integer<IntegerType>::value && sizeof(int64_t) < sizeof(IntegerType),bool>::type
-        is_integer() const noexcept
-        {
             switch (storage_kind())
             {
                 case json_storage_kind::short_str:
                 case json_storage_kind::long_str:
                 {
-                    IntegerType val;
-                    auto result = jsoncons::detail::to_integer(as_string_view().data(), as_string_view().length(), val);
-                    return result ? true : false;
+                    double x{0};
+                    const char_type* s = as_cstring();
+                    std::size_t len = as_string_view().length();
+                    if (JSONCONS_UNLIKELY(len > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')))
+                    {
+                        auto result = jsoncons::hexstr_to_double(s, len, x);
+                        if (result.ec == std::errc::invalid_argument)
+                        {
+                            return result_type(jsoncons::unexpect, conv_errc::not_double);
+                        }
+                    }
+                    else if (JSONCONS_UNLIKELY(len > 3 && s[0] == '-' && s[1] == '0' && (s[2] == 'x' || s[2] == 'X')))
+                    {
+                        auto result = jsoncons::hexstr_to_double(s, len, x);
+                        if (result.ec == std::errc::invalid_argument)
+                        {
+                            return result_type(jsoncons::unexpect, conv_errc::not_double);
+                        }
+                    }
+                    else
+                    {
+                        auto result = jsoncons::decstr_to_double(as_cstring(), as_string_view().length(), x);
+                        if (result.ec == std::errc::invalid_argument)
+                        {
+                            return result_type(jsoncons::unexpect, conv_errc::not_double);
+                        }
+                    }
+                    
+                    return result_type(x);
                 }
+                case json_storage_kind::half_float:
+                    return result_type(binary::decode_half(cast<half_storage>().value()));
+                case json_storage_kind::float64:
+                    return result_type(cast<double_storage>().value());
                 case json_storage_kind::int64:
-                    return as_integer<int64_t>() >= 0 && static_cast<uint64_t>(as_integer<int64_t>()) <= (extension_traits::integer_limits<IntegerType>::max)();
+                    return result_type(static_cast<double>(cast<int64_storage>().value()));
                 case json_storage_kind::uint64:
-                    return as_integer<uint64_t>() <= (extension_traits::integer_limits<IntegerType>::max)();
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().template is_integer<IntegerType>();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().template is_integer<IntegerType>();
+                    return result_type(static_cast<double>(cast<uint64_storage>().value()));
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().try_as_double();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().try_as_double();
                 default:
-                    return false;
+                    return result_type(jsoncons::unexpect, conv_errc::not_double);
             }
         }
 
         double as_double() const
         {
-            switch (storage_kind())
+            auto result = try_as_double();
+            if (!result)
             {
-                case json_storage_kind::short_str:
-                case json_storage_kind::long_str:
-                {
-                    const jsoncons::detail::chars_to to_double;
-                    // to_double() throws std::invalid_argument if conversion fails
-                    return to_double(as_cstring(), as_string_view().length());
-                }
-                case json_storage_kind::half_float:
-                    return binary::decode_half(cast<half_storage>().value());
-                case json_storage_kind::float64:
-                    return cast<double_storage>().value();
-                case json_storage_kind::int64:
-                    return static_cast<double>(cast<int64_storage>().value());
-                case json_storage_kind::uint64:
-                    return static_cast<double>(cast<uint64_storage>().value());
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().as_double();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().as_double();
-                default:
-                    JSONCONS_THROW(json_runtime_error<std::invalid_argument>("Not a double"));
+                JSONCONS_THROW(conv_error(result.error().code()));
             }
+            return *result;
         }
 
-        template <typename SAllocator=std::allocator<char_type>>
-        std::basic_string<char_type,char_traits_type,SAllocator> as_string() const 
+        template <typename T,typename Alloc, typename TempAlloc>
+        typename std::enable_if<ext_traits::is_string<T>::value &&
+                               std::is_same<char_type,typename T::value_type>::value,conversion_result<T>>::type
+        try_as_string(const allocator_set<Alloc,TempAlloc>& aset) const
         {
-            return as_string(SAllocator());
-        }
+            using value_type = T;
+            using result_type = conversion_result<value_type>;
 
-        template <typename SAllocator=std::allocator<char_type>>
-        std::basic_string<char_type,char_traits_type,SAllocator> as_string(const SAllocator& alloc) const 
-        {
-            using string_type2 = std::basic_string<char_type,char_traits_type,SAllocator>;
-
-            std::error_code ec;
             switch (storage_kind())
             {
                 case json_storage_kind::short_str:
+                {
+                    auto& stor = cast<short_string_storage>();
+                    return result_type(jsoncons::make_obj_using_allocator<value_type>(aset.get_allocator(), stor.data(), stor.length()));
+                }
                 case json_storage_kind::long_str:
                 {
-                    return string_type2(as_string_view().data(),as_string_view().length(),alloc);
+                    auto& stor = cast<long_string_storage>();
+                    return result_type(jsoncons::make_obj_using_allocator<value_type>(aset.get_allocator(), stor.data(), stor.length()));
                 }
                 case json_storage_kind::byte_str:
                 {
-                    value_converter<byte_string_view,string_type2> converter;
-                    auto s = converter.convert(as_byte_string_view(), tag(), ec);
-                    if (JSONCONS_UNLIKELY(ec))
-                    {
-                        JSONCONS_THROW(ser_error(ec));
-                    }
-                    return s;
+                    auto& stor = cast<byte_string_storage>();
+                    value_type s = jsoncons::make_obj_using_allocator<value_type>(aset.get_allocator());
+                    bytes_to_string(stor.data(), stor.data()+stor.length(), tag(), s);
+                    return result_type(std::move(s));
                 }
-                case json_storage_kind::array:
-                {
-                    string_type2 s(alloc);
-                    {
-                        basic_compact_json_encoder<char_type,jsoncons::string_sink<string_type2>> encoder(s);
-                        dump(encoder);
-                    }
-                    return s;
-                }
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().as_string(alloc);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().as_string(alloc);
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().template try_as_string<T>(aset);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().template try_as_string<T>(aset);
                 default:
                 {
-                    string_type2 s(alloc);
-                    basic_compact_json_encoder<char_type,jsoncons::string_sink<string_type2>> encoder(s);
-                    dump(encoder);
-                    return s;
+                    value_type s = jsoncons::make_obj_using_allocator<value_type>(aset.get_allocator());
+                    basic_compact_json_encoder<char_type,jsoncons::string_sink<value_type>,TempAlloc> encoder(s, aset.get_temp_allocator());
+                    std::error_code ec;
+                    dump(encoder, ec);
+                    if (JSONCONS_UNLIKELY(ec))
+                    {
+                        return result_type(jsoncons::unexpect, ec);
+                    }
+                    return result_type(std::move(s));
                 }
             }
+        }
+
+        template <typename CharsAlloc>
+        std::basic_string<char_type,char_traits_type,CharsAlloc> as_string(const CharsAlloc& alloc) const 
+        {
+            using value_type = std::basic_string<char_type,char_traits_type,CharsAlloc>;
+            auto r = try_as_string<value_type>(make_alloc_set(alloc));
+            if (!r)
+            {
+                JSONCONS_THROW(conv_error(r.error().code()));
+            }
+            return *r;
+        }
+
+        template <typename CharsAlloc=std::allocator<char_type>>
+        std::basic_string<char_type,char_traits_type,CharsAlloc> as_string() const 
+        {
+            return as_string(CharsAlloc());
+        }
+
+        std::basic_string<char_type,char_traits_type> as_string() const 
+        {
+            return as_string(std::allocator<char_type>()); 
         }
 
         const char_type* as_cstring() const
@@ -3572,10 +3942,10 @@ namespace jsoncons {
                     return cast<short_string_storage>().c_str();
                 case json_storage_kind::long_str:
                     return cast<long_string_storage>().c_str();
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().as_cstring();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().as_cstring();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().as_cstring();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().as_cstring();
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Not a cstring"));
             }
@@ -3596,8 +3966,8 @@ namespace jsoncons {
                     }
                     return (*it).value();
                 }
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().at(key);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().at(key);
                 default:
                     JSONCONS_THROW(not_an_object(key.data(),key.length()));
             }
@@ -3618,10 +3988,10 @@ namespace jsoncons {
                     }
                     return (*it).value();
                 }
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().at(key);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().at(key);
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().at(key);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().at(key);
                 default:
                     JSONCONS_THROW(not_an_object(key.data(),key.length()));
             }
@@ -3639,8 +4009,8 @@ namespace jsoncons {
                     return cast<array_storage>().value().operator[](i);
                 case json_storage_kind::object:
                     return cast<object_storage>().value().at(i);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().at(i);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().at(i);
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Index on non-array value not supported"));
             }
@@ -3658,10 +4028,10 @@ namespace jsoncons {
                     return cast<array_storage>().value().operator[](i);
                 case json_storage_kind::object:
                     return cast<object_storage>().value().at(i);
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().at(i);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().at(i);
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().at(i);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().at(i);
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Index on non-array value not supported"));
             }
@@ -3675,8 +4045,8 @@ namespace jsoncons {
                     return object_range().end();
                 case json_storage_kind::object:
                     return object_iterator(cast<object_storage>().value().find(key));
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().find(key);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().find(key);
                 default:
                     JSONCONS_THROW(not_an_object(key.data(),key.length()));
             }
@@ -3690,10 +4060,10 @@ namespace jsoncons {
                     return object_range().end();
                 case json_storage_kind::object:
                     return const_object_iterator(cast<object_storage>().value().find(key));
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().find(key);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().find(key);
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().find(key);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().find(key);
                 default:
                     JSONCONS_THROW(not_an_object(key.data(),key.length()));
             }
@@ -3720,10 +4090,10 @@ namespace jsoncons {
                         return null();
                     }
                 }
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().at_or_null(key);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().at_or_null(key);
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().at_or_null(key);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().at_or_null(key);
                 default:
                     JSONCONS_THROW(not_an_object(key.data(),key.length()));
             }
@@ -3753,10 +4123,10 @@ namespace jsoncons {
                         return static_cast<T>(std::forward<U>(default_value));
                     }
                 }
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().template get_value_or<T,U>(key,std::forward<U>(default_value));
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().template get_value_or<T,U>(key,std::forward<U>(default_value));
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().template get_value_or<T,U>(key,std::forward<U>(default_value));
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().template get_value_or<T,U>(key,std::forward<U>(default_value));
                 default:
                     JSONCONS_THROW(not_an_object(key.data(),key.length()));
             }
@@ -3774,8 +4144,8 @@ namespace jsoncons {
                 case json_storage_kind::object:
                     cast<object_storage>().value().shrink_to_fit();
                     break;
-                case json_storage_kind::json_reference:
-                    cast<json_reference_storage>().value().shrink_to_fit();
+                case json_storage_kind::json_ref:
+                    cast<json_ref_storage>().value().shrink_to_fit();
                     break;
                 default:
                     break;
@@ -3792,8 +4162,8 @@ namespace jsoncons {
                 case json_storage_kind::object:
                     cast<object_storage>().value().clear();
                     break;
-                case json_storage_kind::json_reference:
-                    cast<json_reference_storage>().value().clear();
+                case json_storage_kind::json_ref:
+                    cast<json_ref_storage>().value().clear();
                     break;
                 default:
                     break;
@@ -3808,8 +4178,8 @@ namespace jsoncons {
                     return object_range().end();
                 case json_storage_kind::object:
                     return object_iterator(cast<object_storage>().value().erase(pos));
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().erase(pos);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().erase(pos);
             default:
                 JSONCONS_THROW(json_runtime_error<std::domain_error>("Not an object"));
             }
@@ -3823,8 +4193,8 @@ namespace jsoncons {
                     return object_range().end();
                 case json_storage_kind::object:
                     return object_iterator(cast<object_storage>().value().erase(first, last));
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().erase(first, last);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().erase(first, last);
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Not an object"));
             }
@@ -3836,8 +4206,8 @@ namespace jsoncons {
             {
                 case json_storage_kind::array:
                     return cast<array_storage>().value().erase(pos);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().erase(pos);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().erase(pos);
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Not an array"));
             }
@@ -3849,8 +4219,8 @@ namespace jsoncons {
             {
                 case json_storage_kind::array:
                     return cast<array_storage>().value().erase(first, last);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().erase(first, last);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().erase(first, last);
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Not an array"));
             }
@@ -3858,17 +4228,16 @@ namespace jsoncons {
 
         // Removes all elements from an array value whose index is between from_index, inclusive, and to_index, exclusive.
 
-        void erase(const string_view_type& key)
+        typename object::size_type erase(string_view_type key)
         {
             switch (storage_kind())
             {
                 case json_storage_kind::empty_object:
-                    break;
+                    return 0;
                 case json_storage_kind::object:
-                    cast<object_storage>().value().erase(key);
-                    break;
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().erase(key);
+                    return cast<object_storage>().value().erase(key);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().erase(key);
                 default:
                     JSONCONS_THROW(not_an_object(key.data(),key.length()));
             }
@@ -3890,8 +4259,8 @@ namespace jsoncons {
                     auto result = cast<object_storage>().value().insert_or_assign(key, std::forward<T>(val));
                     return std::make_pair(object_iterator(result.first), result.second);
                 }
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().insert_or_assign(key, std::forward<T>(val));
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().insert_or_assign(key, std::forward<T>(val));
                 default:
                     JSONCONS_THROW(not_an_object(key.data(),key.length()));
             }
@@ -3913,8 +4282,8 @@ namespace jsoncons {
                     auto result = cast<object_storage>().value().try_emplace(key, std::forward<Args>(args)...);
                     return std::make_pair(object_iterator(result.first),result.second);
                 }
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().try_emplace(key, std::forward<Args>(args)...);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().try_emplace(key, std::forward<Args>(args)...);
                 default:
                     JSONCONS_THROW(not_an_object(key.data(),key.length()));
             }
@@ -3938,15 +4307,15 @@ namespace jsoncons {
                         case json_storage_kind::object:
                             cast<object_storage>().value().merge(source.cast<object_storage>().value());
                             break;
-                        case json_storage_kind::json_reference:
-                            cast<json_reference_storage>().value().merge(source);
+                        case json_storage_kind::json_ref:
+                            cast<json_ref_storage>().value().merge(source);
                             break;
                         default:
                             JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
                     }
                     break;
-                case json_storage_kind::json_reference:
-                    merge(source.cast<json_reference_storage>().value());
+                case json_storage_kind::json_ref:
+                    merge(source.cast<json_ref_storage>().value());
                     break;
                default:
                    JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
@@ -3969,15 +4338,15 @@ namespace jsoncons {
                         case json_storage_kind::object:
                             cast<object_storage>().value().merge(std::move(source.cast<object_storage>().value()));
                             break;
-                        case json_storage_kind::json_reference:
-                            cast<json_reference_storage>().value().merge(std::move(source));
+                        case json_storage_kind::json_ref:
+                            cast<json_ref_storage>().value().merge(std::move(source));
                             break;
                         default:
                             JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
                     }
                     break;
-                case json_storage_kind::json_reference:
-                    merge(std::move(source.cast<json_reference_storage>().value()));
+                case json_storage_kind::json_ref:
+                    merge(std::move(source.cast<json_ref_storage>().value()));
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
@@ -4000,15 +4369,15 @@ namespace jsoncons {
                         case json_storage_kind::object:
                             cast<object_storage>().value().merge(hint, source.cast<object_storage>().value());
                             break;
-                        case json_storage_kind::json_reference:
-                            cast<json_reference_storage>().value().merge(hint, source);
+                        case json_storage_kind::json_ref:
+                            cast<json_ref_storage>().value().merge(hint, source);
                             break;
                         default:
                             JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
                     }
                      break;
-                case json_storage_kind::json_reference:
-                    merge(hint, source.cast<json_reference_storage>().value());
+                case json_storage_kind::json_ref:
+                    merge(hint, source.cast<json_ref_storage>().value());
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
@@ -4031,15 +4400,15 @@ namespace jsoncons {
                         case json_storage_kind::object:
                             cast<object_storage>().value().merge(hint, std::move(source.cast<object_storage>().value()));
                             break;
-                        case json_storage_kind::json_reference:
-                            cast<json_reference_storage>().value().merge(hint, std::move(source));
+                        case json_storage_kind::json_ref:
+                            cast<json_ref_storage>().value().merge(hint, std::move(source));
                             break;
                         default:
                             JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
                     }
                     break;
-                case json_storage_kind::json_reference:
-                    merge(hint, std::move(source.cast<json_reference_storage>().value()));
+                case json_storage_kind::json_ref:
+                    merge(hint, std::move(source.cast<json_ref_storage>().value()));
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
@@ -4064,15 +4433,15 @@ namespace jsoncons {
                         case json_storage_kind::object:
                             cast<object_storage>().value().merge_or_update(source.cast<object_storage>().value());
                             break;
-                        case json_storage_kind::json_reference:
-                            cast<json_reference_storage>().value().merge_or_update(source);
+                        case json_storage_kind::json_ref:
+                            cast<json_ref_storage>().value().merge_or_update(source);
                             break;
                         default:
                             JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge or update a value that is not an object"));
                     }
                     break;
-                case json_storage_kind::json_reference:
-                    merge_or_update(source.cast<json_reference_storage>().value());
+                case json_storage_kind::json_ref:
+                    merge_or_update(source.cast<json_ref_storage>().value());
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
@@ -4095,15 +4464,15 @@ namespace jsoncons {
                         case json_storage_kind::object:
                             cast<object_storage>().value().merge_or_update(std::move(source.cast<object_storage>().value()));
                             break;
-                        case json_storage_kind::json_reference:
-                            cast<json_reference_storage>().value().merge_or_update(std::move(source));
+                        case json_storage_kind::json_ref:
+                            cast<json_ref_storage>().value().merge_or_update(std::move(source));
                             break;
                         default:
                             JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge or update a value that is not an object"));
                     }
                     break;
-                case json_storage_kind::json_reference:
-                    merge_or_update(std::move(source.cast<json_reference_storage>().value()));
+                case json_storage_kind::json_ref:
+                    merge_or_update(std::move(source.cast<json_ref_storage>().value()));
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
@@ -4126,15 +4495,15 @@ namespace jsoncons {
                         case json_storage_kind::object:
                             cast<object_storage>().value().merge_or_update(hint, source.cast<object_storage>().value());
                             break;
-                        case json_storage_kind::json_reference:
-                            cast<json_reference_storage>().value().merge_or_update(hint, source);
+                        case json_storage_kind::json_ref:
+                            cast<json_ref_storage>().value().merge_or_update(hint, source);
                             break;
                         default:
                             JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge or update a value that is not an object"));
                     }
                     break;
-                case json_storage_kind::json_reference:
-                    merge_or_update(hint, source.cast<json_reference_storage>().value());
+                case json_storage_kind::json_ref:
+                    merge_or_update(hint, source.cast<json_ref_storage>().value());
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
@@ -4157,15 +4526,15 @@ namespace jsoncons {
                         case json_storage_kind::object:
                             cast<object_storage>().value().merge_or_update(hint, std::move(source.cast<object_storage>().value()));
                             break;
-                        case json_storage_kind::json_reference:
-                            cast<json_reference_storage>().value().merge_or_update(hint, std::move(source));
+                        case json_storage_kind::json_ref:
+                            cast<json_ref_storage>().value().merge_or_update(hint, std::move(source));
                             break;
                         default:
                             JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge or update a value that is not an object"));
                     }
                     break;
-                case json_storage_kind::json_reference:
-                    merge_or_update(hint, std::move(source.cast<json_reference_storage>().value()));
+                case json_storage_kind::json_ref:
+                    merge_or_update(hint, std::move(source.cast<json_ref_storage>().value()));
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to merge a value that is not an object"));
@@ -4182,8 +4551,8 @@ namespace jsoncons {
                     return object_iterator(cast<object_storage>().value().insert_or_assign(hint, name, std::forward<T>(val)));
                 case json_storage_kind::object:
                     return object_iterator(cast<object_storage>().value().insert_or_assign(hint, name, std::forward<T>(val)));
-                case json_storage_kind::json_reference:
-                    return object_iterator(cast<json_reference_storage>().value().insert_or_assign(hint, name, std::forward<T>(val)));
+                case json_storage_kind::json_ref:
+                    return object_iterator(cast<json_ref_storage>().value().insert_or_assign(hint, name, std::forward<T>(val)));
                 default:
                     JSONCONS_THROW(not_an_object(name.data(),name.length()));
             }
@@ -4199,8 +4568,8 @@ namespace jsoncons {
                     return object_iterator(cast<object_storage>().value().try_emplace(hint, name, std::forward<Args>(args)...));
                 case json_storage_kind::object:
                     return object_iterator(cast<object_storage>().value().try_emplace(hint, name, std::forward<Args>(args)...));
-                case json_storage_kind::json_reference:
-                    return object_iterator(cast<json_reference_storage>().value().try_emplace(hint, name, std::forward<Args>(args)...));
+                case json_storage_kind::json_ref:
+                    return object_iterator(cast<json_ref_storage>().value().try_emplace(hint, name, std::forward<Args>(args)...));
                 default:
                     JSONCONS_THROW(not_an_object(name.data(),name.length()));
             }
@@ -4214,8 +4583,8 @@ namespace jsoncons {
                 case json_storage_kind::array:
                     return cast<array_storage>().value().insert(pos, std::forward<T>(val));
                     break;
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().insert(pos, std::forward<T>(val));
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().insert(pos, std::forward<T>(val));
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to insert into a value that is not an array"));
@@ -4230,8 +4599,8 @@ namespace jsoncons {
                 case json_storage_kind::array:
                     return cast<array_storage>().value().insert(pos, first, last);
                     break;
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().insert(pos, first, last);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().insert(pos, first, last);
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to insert into a value that is not an array"));
@@ -4250,8 +4619,8 @@ namespace jsoncons {
                 case json_storage_kind::object:
                     cast<object_storage>().value().insert(first, last);
                     break;
-                case json_storage_kind::json_reference:
-                    cast<json_reference_storage>().value().insert(first, last);
+                case json_storage_kind::json_ref:
+                    cast<json_ref_storage>().value().insert(first, last);
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to insert into a value that is not an object"));
@@ -4270,8 +4639,8 @@ namespace jsoncons {
                 case json_storage_kind::object:
                     cast<object_storage>().value().insert(tag, first, last);
                     break;
-                case json_storage_kind::json_reference:
-                    cast<json_reference_storage>().value().insert(tag, first, last);
+                case json_storage_kind::json_ref:
+                    cast<json_ref_storage>().value().insert(tag, first, last);
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to insert into a value that is not an object"));
@@ -4286,8 +4655,8 @@ namespace jsoncons {
                 case json_storage_kind::array:
                     return cast<array_storage>().value().emplace(pos, std::forward<Args>(args)...);
                     break;
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().emplace(pos, std::forward<Args>(args)...);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().emplace(pos, std::forward<Args>(args)...);
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to insert into a value that is not an array"));
             }
@@ -4300,8 +4669,8 @@ namespace jsoncons {
             {
                 case json_storage_kind::array:
                     return cast<array_storage>().value().emplace_back(std::forward<Args>(args)...);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().emplace_back(std::forward<Args>(args)...);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().emplace_back(std::forward<Args>(args)...);
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to insert into a value that is not an array"));
             }
@@ -4320,8 +4689,8 @@ namespace jsoncons {
                 case json_storage_kind::array:
                     cast<array_storage>().value().push_back(std::forward<T>(val));
                     break;
-                case json_storage_kind::json_reference:
-                    cast<json_reference_storage>().value().push_back(std::forward<T>(val));
+                case json_storage_kind::json_ref:
+                    cast<json_ref_storage>().value().push_back(std::forward<T>(val));
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to insert into a value that is not an array"));
@@ -4335,8 +4704,8 @@ namespace jsoncons {
                 case json_storage_kind::array:
                     cast<array_storage>().value().push_back(std::move(val));
                     break;
-                case json_storage_kind::json_reference:
-                    cast<json_reference_storage>().value().push_back(std::move(val));
+                case json_storage_kind::json_ref:
+                    cast<json_ref_storage>().value().push_back(std::move(val));
                     break;
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Attempting to insert into a value that is not an array"));
@@ -4352,12 +4721,6 @@ namespace jsoncons {
             return s;
         }
 
-        template <typename InputIterator>
-        basic_json(InputIterator first, InputIterator last, const Allocator& alloc = Allocator())
-            : basic_json(json_array_arg,first,last,alloc)
-        {
-        }
-
         object_range_type object_range()
         {
             switch (storage_kind())
@@ -4367,8 +4730,8 @@ namespace jsoncons {
                 case json_storage_kind::object:
                     return object_range_type(object_iterator(cast<object_storage>().value().begin()),
                                                   object_iterator(cast<object_storage>().value().end()));
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().object_range();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().object_range();
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Not an object"));
             }
@@ -4383,10 +4746,10 @@ namespace jsoncons {
                 case json_storage_kind::object:
                     return const_object_range_type(const_object_iterator(cast<object_storage>().value().begin()),
                                                         const_object_iterator(cast<object_storage>().value().end()));
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().object_range();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().object_range();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().object_range();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().object_range();
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Not an object"));
             }
@@ -4399,8 +4762,8 @@ namespace jsoncons {
                 case json_storage_kind::array:
                     return array_range_type(cast<array_storage>().value().begin(),
                         cast<array_storage>().value().end());
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().array_range();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().array_range();
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Not an array"));
             }
@@ -4413,10 +4776,10 @@ namespace jsoncons {
                 case json_storage_kind::array:
                     return const_array_range_type(cast<array_storage>().value().begin(),
                         cast<array_storage>().value().end());
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().array_range();
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().array_range();
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().array_range();
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().array_range();
                 default:
                     JSONCONS_THROW(json_runtime_error<std::domain_error>("Not an array"));
             }
@@ -4489,11 +4852,103 @@ namespace jsoncons {
                     visitor.end_array(context, ec);
                     break;
                 }
-                case json_storage_kind::json_const_reference:
-                    return cast<json_const_reference_storage>().value().dump_noflush(visitor, ec);
-                case json_storage_kind::json_reference:
-                    return cast<json_reference_storage>().value().dump_noflush(visitor, ec);
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().dump_noflush(visitor, ec);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().dump_noflush(visitor, ec);
                 default:
+                    break;
+            }
+        }
+
+        write_result try_dump_noflush(basic_json_visitor<char_type>& visitor) const
+        {
+            std::error_code ec;
+            const ser_context context{};
+            switch (storage_kind())
+            {
+                case json_storage_kind::short_str:
+                case json_storage_kind::long_str:
+                    visitor.string_value(as_string_view(), tag(), context, ec);
+                    return ec ? write_result{unexpect, ec} : write_result{};
+                case json_storage_kind::byte_str:
+                    if (tag() == semantic_tag::ext)
+                    {
+                        visitor.byte_string_value(as_byte_string_view(), ext_tag(), context, ec);
+                    }
+                    else
+                    {
+                        visitor.byte_string_value(as_byte_string_view(), tag(), context, ec);
+                    }
+                    return ec ? write_result{unexpect, ec} : write_result{};
+                case json_storage_kind::half_float:
+                    visitor.half_value(cast<half_storage>().value(), tag(), context, ec);
+                    return ec ? write_result{unexpect, ec} : write_result{};
+                case json_storage_kind::float64:
+                    visitor.double_value(cast<double_storage>().value(), 
+                                         tag(), context, ec);
+                    return ec ? write_result{unexpect, ec} : write_result{};
+                case json_storage_kind::int64:
+                    visitor.int64_value(cast<int64_storage>().value(), tag(), context, ec);
+                    return ec ? write_result{unexpect, ec} : write_result{};
+                case json_storage_kind::uint64:
+                    visitor.uint64_value(cast<uint64_storage>().value(), tag(), context, ec);
+                    return ec ? write_result{unexpect, ec} : write_result{};
+                case json_storage_kind::boolean:
+                    visitor.bool_value(cast<bool_storage>().value(), tag(), context, ec);
+                    return ec ? write_result{unexpect, ec} : write_result{};
+                case json_storage_kind::null:
+                    visitor.null_value(tag(), context, ec);
+                    return ec ? write_result{unexpect, ec} : write_result{};
+                case json_storage_kind::empty_object:
+                    visitor.begin_object(0, tag(), context, ec);
+                    visitor.end_object(context, ec);
+                    return ec ? write_result{unexpect, ec} : write_result{};
+                case json_storage_kind::object:
+                {
+                    visitor.begin_object(size(), tag(), context, ec);
+                    const object& o = cast<object_storage>().value();
+                    for (auto it = o.begin(); it != o.end(); ++it)
+                    {
+                        visitor.key(string_view_type(((*it).key()).data(),(*it).key().length()), context, ec);
+                        (*it).value().dump_noflush(visitor, ec);
+                        if (JSONCONS_UNLIKELY(ec))
+                        {
+                            return write_result{unexpect, ec};
+                        }
+                    }
+                    visitor.end_object(context, ec);
+                    if (JSONCONS_UNLIKELY(ec))
+                    {
+                        return write_result{unexpect, ec};
+                    }
+                    return write_result{};
+                }
+                case json_storage_kind::array:
+                {
+                    visitor.begin_array(size(), tag(), context, ec);
+                    const array& o = cast<array_storage>().value();
+                    for (const_array_iterator it = o.begin(); it != o.end(); ++it)
+                    {
+                        auto r = (*it).try_dump_noflush(visitor);
+                        if (JSONCONS_UNLIKELY(!r))
+                        {
+                            return r;
+                        }
+                    }
+                    visitor.end_array(context, ec);
+                    if (JSONCONS_UNLIKELY(ec))
+                    {
+                        return write_result{unexpect, ec};
+                    }
+                    return write_result{};
+                }
+                case json_storage_kind::const_json_ref:
+                    return cast<const_json_ref_storage>().value().try_dump_noflush(visitor);
+                case json_storage_kind::json_ref:
+                    return cast<json_ref_storage>().value().try_dump_noflush(visitor);
+                default:
+                    JSONCONS_UNREACHABLE();
                     break;
             }
         }
@@ -4518,6 +4973,7 @@ namespace jsoncons {
             return is;
         }
 
+#if !defined(JSONCONS_NO_DEPRECATED)
         friend basic_json deep_copy(const basic_json& other)
         {
             switch (other.storage_kind())
@@ -4544,34 +5000,35 @@ namespace jsoncons {
                     }
                     return j;
                 }
-                case json_storage_kind::json_const_reference:
-                    return deep_copy(other.cast<json_const_reference_storage>().value());
-                case json_storage_kind::json_reference:
-                    return deep_copy(other.cast<json_reference_storage>().value());
+                case json_storage_kind::const_json_ref:
+                    return deep_copy(other.cast<const_json_ref_storage>().value());
+                case json_storage_kind::json_ref:
+                    return deep_copy(other.cast<json_ref_storage>().value());
                 default:
                     return other;
             }
         }
+#endif
     };
 
     // operator==
 
     template <typename Json>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value,bool>::type
     operator==(const Json& lhs, const Json& rhs) noexcept
     {
         return lhs.compare(rhs) == 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator==(const Json& lhs, const T& rhs) 
     {
         return lhs.compare(rhs) == 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator==(const T& lhs, const Json& rhs) 
     {
         return rhs.compare(lhs) == 0;
@@ -4580,21 +5037,21 @@ namespace jsoncons {
     // operator!=
 
     template <typename Json>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value,bool>::type
     operator!=(const Json& lhs, const Json& rhs) noexcept
     {
         return lhs.compare(rhs) != 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator!=(const Json& lhs, const T& rhs) 
     {
         return lhs.compare(rhs) != 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator!=(const T& lhs, const Json& rhs) 
     {
         return rhs.compare(lhs) != 0;
@@ -4603,21 +5060,21 @@ namespace jsoncons {
     // operator<
 
     template <typename Json>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value,bool>::type
     operator<(const Json& lhs, const Json& rhs) noexcept
     {
         return lhs.compare(rhs) < 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator<(const Json& lhs, const T& rhs) 
     {
         return lhs.compare(rhs) < 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator<(const T& lhs, const Json& rhs) 
     {
         return rhs.compare(lhs) > 0;
@@ -4626,21 +5083,21 @@ namespace jsoncons {
     // operator<=
 
     template <typename Json>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value,bool>::type
     operator<=(const Json& lhs, const Json& rhs) noexcept
     {
         return lhs.compare(rhs) <= 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator<=(const Json& lhs, const T& rhs) 
     {
         return lhs.compare(rhs) <= 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator<=(const T& lhs, const Json& rhs) 
     {
         return rhs.compare(lhs) >= 0;
@@ -4649,21 +5106,21 @@ namespace jsoncons {
     // operator>
 
     template <typename Json>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value,bool>::type
     operator>(const Json& lhs, const Json& rhs) noexcept
     {
         return lhs.compare(rhs) > 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator>(const Json& lhs, const T& rhs) 
     {
         return lhs.compare(rhs) > 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator>(const T& lhs, const Json& rhs) 
     {
         return rhs.compare(lhs) < 0;
@@ -4672,21 +5129,21 @@ namespace jsoncons {
     // operator>=
 
     template <typename Json>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value,bool>::type
     operator>=(const Json& lhs, const Json& rhs) noexcept
     {
         return lhs.compare(rhs) >= 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator>=(const Json& lhs, const T& rhs) 
     {
         return lhs.compare(rhs) >= 0;
     }
 
     template <typename Json,typename T>
-    typename std::enable_if<extension_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
+    typename std::enable_if<ext_traits::is_basic_json<Json>::value && std::is_convertible<T,Json>::value,bool>::type
     operator>=(const T& lhs, const Json& rhs) 
     {
         return rhs.compare(lhs) <= 0;
@@ -4702,8 +5159,8 @@ namespace jsoncons {
 
     using json = basic_json<char,sorted_policy,std::allocator<char>>;
     using wjson = basic_json<wchar_t,sorted_policy,std::allocator<char>>;
-    using ojson = basic_json<char, order_preserving_policy, std::allocator<char>>;
-    using wojson = basic_json<wchar_t, order_preserving_policy, std::allocator<char>>;
+    using ojson = basic_json<char, ordered_policy, std::allocator<char>>;
+    using wojson = basic_json<wchar_t, ordered_policy, std::allocator<char>>;
 
     inline namespace literals {
 
@@ -4739,10 +5196,11 @@ namespace jsoncons {
         using basic_json = jsoncons::basic_json<CharT, Policy, std::pmr::polymorphic_allocator<char>>;
         using json = basic_json<char,sorted_policy>;
         using wjson = basic_json<wchar_t,sorted_policy>;
-        using ojson = basic_json<char, order_preserving_policy>;
-        using wojson = basic_json<wchar_t, order_preserving_policy>;
+        using ojson = basic_json<char, ordered_policy>;
+        using wojson = basic_json<wchar_t, ordered_policy>;
     } // namespace pmr
     #endif
+
 
 } // namespace jsoncons
 

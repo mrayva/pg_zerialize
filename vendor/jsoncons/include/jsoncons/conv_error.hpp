@@ -1,4 +1,4 @@
-/// Copyright 2013-2025 Daniel Parker
+/// Copyright 2013-2026 Daniel Parker
 // Distributed under the Boost license, Version 1.0.
 // (See accompanying file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 
@@ -20,9 +20,6 @@ namespace jsoncons {
 
     class conv_error : public std::system_error, public virtual json_exception
     {
-        std::size_t line_number_{0};
-        std::size_t column_number_{0};
-        mutable std::string what_;
     public:
         conv_error(std::error_code ec)
             : std::system_error(ec)
@@ -32,58 +29,17 @@ namespace jsoncons {
             : std::system_error(ec, what_arg)
         {
         }
-        conv_error(std::error_code ec, std::size_t position)
-            : std::system_error(ec), column_number_(position)
-        {
-        }
-        conv_error(std::error_code ec, std::size_t line, std::size_t column)
-            : std::system_error(ec), line_number_(line), column_number_(column)
+        conv_error(std::error_code ec, const char* what_arg)
+            : std::system_error(ec, what_arg)
         {
         }
         conv_error(const conv_error& other) = default;
 
         conv_error(conv_error&& other) = default;
-
-        const char* what() const noexcept override
+        
+        const char* what() const noexcept final
         {
-            if (what_.empty())
-            {
-                JSONCONS_TRY
-                {
-                    what_.append(std::system_error::what());
-                    if (line_number_ != 0 && column_number_ != 0)
-                    {
-                        what_.append(" at line ");
-                        what_.append(std::to_string(line_number_));
-                        what_.append(" and column ");
-                        what_.append(std::to_string(column_number_));
-                    }
-                    else if (column_number_ != 0)
-                    {
-                        what_.append(" at position ");
-                        what_.append(std::to_string(column_number_));
-                    }
-                    return what_.c_str();
-                }
-                JSONCONS_CATCH(...)
-                {
-                    return std::system_error::what();
-                }
-            }
-            else
-            {
-                return what_.c_str();
-            }
-        }
-
-        std::size_t line() const noexcept
-        {
-            return line_number_;
-        }
-
-        std::size_t column() const noexcept
-        {
-            return column_number_;
+            return std::system_error::what();
         }
     };
 
@@ -91,11 +47,14 @@ namespace jsoncons {
     {
         success = 0,
         conversion_failed,
+        match_failed,
         not_utf8,
         not_wide_char,
         not_vector,
         not_array,
+        invalid_mdarray,
         not_map,
+        not_key,
         not_pair,
         not_string,
         not_string_view,
@@ -113,14 +72,9 @@ namespace jsoncons {
         not_bitset,
         not_base64,
         not_base64url,
-        not_base16
-    };
-
-    template <typename InputIt>
-    struct decode_result 
-    {
-        InputIt it;
-        conv_errc ec;
+        not_base16,
+        not_epoch,
+        missing_required_member
     };
 
 } // namespace jsoncons
@@ -150,6 +104,8 @@ namespace detail {
             {
                 case conv_errc::conversion_failed:
                     return "Unable to convert into the provided type";
+                case conv_errc::match_failed:
+                    return "Unable to match expected value";
                 case conv_errc::not_utf8:
                     return "Cannot convert string to UTF-8";
                 case conv_errc::not_wide_char:
@@ -158,8 +114,12 @@ namespace detail {
                     return "Cannot convert to vector";
                 case conv_errc::not_array:
                     return "Cannot convert to std::array";
+                case conv_errc::invalid_mdarray:
+                    return "Invalid multi-dimensional array";
                 case conv_errc::not_map:
                     return "Cannot convert to map";
+                case conv_errc::not_key:
+                    return "Not a key";
                 case conv_errc::not_pair:
                     return "Cannot convert to std::pair";
                 case conv_errc::not_string:
@@ -196,6 +156,10 @@ namespace detail {
                     return "Input is not a base64url encoded string";
                 case conv_errc::not_base16:
                     return "Input is not a base16 encoded string";
+                case conv_errc::not_epoch:
+                    return "Cannot convert to epoch";
+                case conv_errc::missing_required_member:
+                    return "Missing required JSON object member";
                 default:
                     return "Unknown conversion error";
             }
@@ -205,14 +169,14 @@ namespace detail {
 } // namespace detail
 
 extern inline
-const std::error_category& conv_error_category()
+const std::error_category& conv_error_category() noexcept
 {
   static detail::conv_error_category_impl instance;
   return instance;
 }
 
 inline 
-std::error_code make_error_code(conv_errc result)
+std::error_code make_error_code(conv_errc result) noexcept
 {
     return std::error_code(static_cast<int>(result),conv_error_category());
 }

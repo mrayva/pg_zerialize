@@ -1,4 +1,4 @@
-// Copyright 2013-2025 Daniel Parker
+// Copyright 2013-2026 Daniel Parker
 // Distributed under the Boost license, Version 1.0.
 // (See accompanying file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 
@@ -11,6 +11,25 @@
 #include <cstdint>
 #include <cstring> // std::memcpy
 #include <limits> // std::numeric_limits
+
+#if (!defined(JSONCONS_NO_EXCEPTIONS))
+// Check if exceptions are disabled.
+#  if defined( __cpp_exceptions) && __cpp_exceptions == 0
+#   define JSONCONS_NO_EXCEPTIONS 1
+#  endif
+#endif
+
+#if !defined(JSONCONS_NO_EXCEPTIONS)
+#if defined(__GNUC__) && !defined(__EXCEPTIONS)
+# define JSONCONS_NO_EXCEPTIONS 1
+#elif defined(_MSC_VER)
+#if defined(_HAS_EXCEPTIONS) && _HAS_EXCEPTIONS == 0
+# define JSONCONS_NO_EXCEPTIONS 1
+#elif !defined(_CPPUNWIND)
+# define JSONCONS_NO_EXCEPTIONS 1
+#endif
+#endif
+#endif
 
 #if !defined(JSONCONS_NO_EXCEPTIONS)
     #define JSONCONS_THROW(exception) throw exception
@@ -129,6 +148,23 @@
    #endif
 #endif
 
+#if !defined(JSONCONS_HAS_STD_FROM_CHARS)
+#  if defined(__GNUC__)
+#   if (__GNUC__ >= 11)
+#    if (__cplusplus >= 201703)
+#     if !defined(__MINGW32__)
+#      define JSONCONS_HAS_STD_FROM_CHARS 1
+#     endif // !defined(__MINGW32__)
+#    endif // (__cplusplus >= 201703)
+#   endif // (__GNUC__ >= 11)
+#  endif // defined(__GNUC__)
+#  if defined(_MSC_VER)
+#   if (_MSC_VER >= 1924 && _MSVC_LANG >= 201703)
+#    define JSONCONS_HAS_STD_FROM_CHARS 1
+#   endif // (_MSC_VER >= 1924 && MSVC_LANG >= 201703)
+#  endif // defined(_MSC_VER)
+#endif
+
 #if defined(JSONCONS_HAS_STD_FROM_CHARS) && JSONCONS_HAS_STD_FROM_CHARS
 #include <charconv>
 #endif
@@ -156,9 +192,13 @@
 #if defined(JSONCONS_HAS_2017)
     #define JSONCONS_NODISCARD [[nodiscard]]
     #define JSONCONS_IF_CONSTEXPR if constexpr
+    #define JSONCONS_INLINE_CONSTEXPR inline constexpr
+    #define JSONCONS_ATTRIBUTE_NODISCARD [[nodiscard]]
 #else
     #define JSONCONS_NODISCARD
     #define JSONCONS_IF_CONSTEXPR if 
+    #define JSONCONS_INLINE_CONSTEXPR constexpr
+    #define JSONCONS_ATTRIBUTE_NODISCARD 
 #endif
 
 #if !defined(JSONCONS_HAS_POLYMORPHIC_ALLOCATOR)
@@ -227,26 +267,6 @@
 #  endif // defined(JSONCONS_HAS_2017)
 #endif // !defined(JSONCONS_HAS_FILESYSTEM)
 
-#if (!defined(JSONCONS_NO_EXCEPTIONS))
-// Check if exceptions are disabled.
-#  if defined( __cpp_exceptions) && __cpp_exceptions == 0
-#   define JSONCONS_NO_EXCEPTIONS 1
-#  endif
-#endif
-
-#if !defined(JSONCONS_NO_EXCEPTIONS)
-
-#if defined(__GNUC__) && !defined(__EXCEPTIONS)
-# define JSONCONS_NO_EXCEPTIONS 1
-#elif defined(_MSC_VER)
-#if defined(_HAS_EXCEPTIONS) && _HAS_EXCEPTIONS == 0
-# define JSONCONS_NO_EXCEPTIONS 1
-#elif !defined(_CPPUNWIND)
-# define JSONCONS_NO_EXCEPTIONS 1
-#endif
-#endif
-#endif
-
 #if !defined(JSONCONS_HAS_STD_MAKE_UNIQUE)
    #if defined(__clang__) && defined(__cplusplus)
       #if defined(__APPLE__)
@@ -289,19 +309,24 @@
 
 // gcc and clang
 #if !defined(__CUDA_ARCH__)
+
 #if (defined(__clang__) || defined(__GNUC__)) && defined(__cplusplus)
+
 #if defined(__SIZEOF_INT128__) && !defined(_MSC_VER)
 #  define JSONCONS_HAS_INT128
 #endif
 
 #if (defined(linux) || defined(__linux) || defined(__linux__) || defined(__GNU__) || defined(__GLIBC__)) && !defined(_CRAYC)
+#if defined(__clang__) 
 #if (__clang_major__ >= 4) && defined(__has_include)
 #if __has_include(<quadmath.h>)
 #  define JSONCONS_HAS_FLOAT128
 #endif
 #endif
 #endif
-#endif
+#endif 
+
+#endif // (__clang__ || __GNUC__) && __cplusplus
 
 #if defined(__GNUC__)
 #if defined(_GLIBCXX_USE_FLOAT128)
@@ -318,6 +343,7 @@
 #endif
 #endif
 #endif
+
 #endif // __CUDA_ARCH__
 
 #ifndef JSONCONS_FORCE_INLINE
@@ -330,6 +356,43 @@
 # endif
 #endif // JSONCONS_FORCE_INLINE
  
+
+/** compiler builtin check (since gcc 10.0, clang 2.6, icc 2021) */
+#ifndef JSONCONS_HAS_BUILTIN
+#   ifdef __has_builtin
+#       define JSONCONS_HAS_BUILTIN(x) __has_builtin(x)
+#   else
+#       define JSONCONS_HAS_BUILTIN(x) 0
+#   endif
+#endif
+
+/** compiler attribute check (since gcc 5.0, clang 2.9, icc 17) */
+#ifndef JSONCONS_HAS_ATTRIBUTE
+#   ifdef __has_attribute
+#       define JSONCONS_HAS_ATTRIBUTE(x) __has_attribute(x)
+#   else
+#       define JSONCONS_HAS_ATTRIBUTE(x) 0
+#   endif
+#endif
+
+/** compiler feature check (since clang 2.6, icc 17) */
+#ifndef JSONCONS_HAS_FEATURE
+#   ifdef __has_feature
+#       define JSONCONS_HAS_FEATURE(x) __has_feature(x)
+#   else
+#       define JSONCONS_HAS_FEATURE(x) 0
+#   endif
+#endif
+
+/** include check (since gcc 5.0, clang 2.7, icc 16, msvc 2017 15.3) */
+#ifndef JSONCONS_HAS_INCLUDE
+#   ifdef __has_include
+#       define JSONCONS_HAS_INCLUDE(x) __has_include(x)
+#   else
+#       define JSONCONS_HAS_INCLUDE(x) 0
+#   endif
+#endif
+
 // Follows boost config/detail/suffix.hpp
 #if defined(JSONCONS_HAS_INT128) && defined(__cplusplus)
 namespace jsoncons{
@@ -415,7 +478,7 @@ namespace jsoncons {
 namespace jsoncons { 
 namespace binary { 
 
-    static inline bool add_check_overflow(std::size_t v1, std::size_t v2, std::size_t *r)
+    inline bool add_check_overflow(std::size_t v1, std::size_t v2, std::size_t *r)
     {
     #if ((defined(__GNUC__) && (__GNUC__ >= 5)) && !defined(__INTEL_COMPILER)) || __has_builtin(__builtin_add_overflow)
         return __builtin_add_overflow(v1, v2, r);
@@ -496,5 +559,46 @@ namespace binary {
 } // namespace binary
 } // namespace jsoncons
 // allow to disable exceptions
+
+#if defined(JSONCONS_HAS_2017)
+#  define JSONCONS_FALLTHROUGH [[fallthrough]]
+#elif defined(__clang__)
+#  define JSONCONS_FALLTHROUGH [[clang::fallthrough]]
+#elif defined(__GNUC__) && ((__GNUC__ >= 7))
+#  define JSONCONS_FALLTHROUGH __attribute__((fallthrough))
+#elif defined (__GNUC__)
+#  define JSONCONS_FALLTHROUGH // FALLTHRU
+#else
+#  define JSONCONS_FALLTHROUGH
+#endif
+
+#if defined( __INTEL_COMPILER ) && __INTEL_COMPILER >= 1300 && \
+	!defined( _MSC_VER )
+
+	#define JSONCONS_ICC_GCC
+
+#endif // ICC check
+
+#if defined( __GNUC__ ) || defined( __clang__ ) || \
+	defined( __IBMC__ ) || defined( __IBMCPP__ ) || defined( JSONCONS_ICC_GCC )
+
+	#define JSONCONS_HAS_GCC_BUILTINS
+
+#endif // GCC built-ins check
+
+#if defined( _MSC_VER )
+	#if defined( __BMI2__ ) || ( !defined( JSONCONS_HAS_GCC_BUILTINS ) && \
+		defined( _M_AMD64 ) && defined( __AVX2__ ) && \
+		( defined( __INTEL_COMPILER ) || _MSC_VER >= 1900 ))
+
+		#include <immintrin.h>
+		#define JSONCONS_HAS_MULX_INTRINSIC
+
+	#else // BMI2
+
+		#include <intrin.h>
+
+	#endif // BMI2
+#endif // defined( _MSC_VER )
 
 #endif // JSONCONS_CONFIG_COMPILER_SUPPORT_HPP

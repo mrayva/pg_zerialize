@@ -1,4 +1,4 @@
-/// Copyright 2013-2025 Daniel Parker
+/// Copyright 2013-2026 Daniel Parker
 // Distributed under the Boost license, Version 1.0.
 // (See accompanying file LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
 
@@ -11,7 +11,8 @@
 #include <system_error>
 #include <type_traits>
 
-namespace jsoncons { namespace bson {
+namespace jsoncons { 
+namespace bson {
 
 enum class bson_errc
 {
@@ -57,7 +58,7 @@ public:
             case bson_errc::length_is_negative:
                 return "Request for the length of a binary returned a negative result";
             case bson_errc::unknown_type:
-                return "An unknown type was found in the stream";
+                return "Unknown type in input";
             case bson_errc::number_too_large:
                 return "Number too large";
             case bson_errc::invalid_decimal128_string:
@@ -79,14 +80,14 @@ public:
 };
 
 inline
-const std::error_category& bson_error_category()
+const std::error_category& bson_error_category() noexcept
 {
   static bson_error_category_impl instance;
   return instance;
 }
 
 inline 
-std::error_code make_error_code(bson_errc result)
+std::error_code make_error_code(bson_errc result) noexcept
 {
     return std::error_code(static_cast<int>(result),bson_error_category());
 }

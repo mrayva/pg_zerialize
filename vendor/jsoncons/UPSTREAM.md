@@ -3,8 +3,16 @@
 The vendored source is synchronized with:
 
 - Repository: <https://github.com/danielaparker/jsoncons>
-- Tag: `v1.3.2`
+- Tag: `v1.9.0`
 - License: Boost Software License 1.0 (`LICENSE` in this directory)
+
+Bumped from `v1.3.2` (found stale during a dependency-freshness audit). Recomputed the used-header
+set per the Updating steps below rather than diffing the old one - jsoncons restructured
+significantly between the two tags (63 -> 73 files; 13 removed, e.g. `json_object.hpp`,
+`decode_traits.hpp`, moved/renamed into a new `jsoncons/reflect/` namespace and elsewhere; 22
+added, e.g. `jsoncons/reflect/*`, `jsoncons/utility/*`). No local patch to reapply (vendored
+verbatim). Verified: full REGRESS suite green, 29/29, including `pg_zerialize_bson_builders`/
+`pg_zerialize_bson_deserialization` (the actual `bson_bytes_encoder` consumers).
 
 ## Why jsoncons is vendored (not apt) and pruned
 
