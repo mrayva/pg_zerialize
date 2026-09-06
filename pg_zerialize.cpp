@@ -51,6 +51,20 @@ Datum jsonb_object_agg_finalfn(PG_FUNCTION_ARGS);
 // above) is done.
 #undef INVALID
 
+// utils/c.h (pulled in above, via postgres.h) #defines gettext/dgettext/
+// ngettext/dngettext as bare macro stubs when the server was built without
+// NLS support (ENABLE_NLS undefined -- true for a plain from-source build
+// with no --enable-nls). One of the C++ standard headers or vendored
+// libraries below transitively includes <libintl.h>, whose real function
+// declarations (e.g. `extern char *dngettext(const char *, const char *,
+// const char *, unsigned long)`) get mangled by the macro substitution
+// into invalid syntax. This file never calls PostgreSQL's translation
+// macros, so it's safe to drop them once their legitimate use above is done.
+#undef gettext
+#undef dgettext
+#undef ngettext
+#undef dngettext
+
 #include <vector>
 #include <deque>
 #include <string>
