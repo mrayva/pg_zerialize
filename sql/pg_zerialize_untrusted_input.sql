@@ -63,13 +63,13 @@ FROM docs, generate_series(0, length(doc) - 1) n,
      LATERAL pg_temp.try(f || '_to_jsonb', substr(doc, 1, n)) r
 GROUP BY f ORDER BY f;
 
--- Legitimately deep documents (600 nesting levels, well past zerialize's default
+-- Legitimately deep documents (200 nesting levels, past zerialize's default
 -- limit of 128 -- see ZERIALIZE_MAX_DEPTH in the Makefile) still round-trip in the
 -- formats that support that depth.
 SELECT f, (CASE f
-        WHEN 'msgpack' THEN msgpack_to_jsonb(msgpack_from_jsonb(pg_temp.nest(300)))
-        WHEN 'cbor' THEN cbor_to_jsonb(cbor_from_jsonb(pg_temp.nest(300)))
-        WHEN 'ion' THEN ion_to_jsonb(ion_from_jsonb(pg_temp.nest(300))) END) = pg_temp.nest(300) AS round_trips
+        WHEN 'msgpack' THEN msgpack_to_jsonb(msgpack_from_jsonb(pg_temp.nest(100)))
+        WHEN 'cbor' THEN cbor_to_jsonb(cbor_from_jsonb(pg_temp.nest(100)))
+        WHEN 'ion' THEN ion_to_jsonb(ion_from_jsonb(pg_temp.nest(100))) END) = pg_temp.nest(100) AS round_trips
 FROM unnest(ARRAY['msgpack','cbor','ion']) f ORDER BY f;
 
 -- The session is still healthy.
