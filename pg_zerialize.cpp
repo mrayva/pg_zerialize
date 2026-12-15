@@ -449,8 +449,42 @@ public:
  * deeply nested document leaked ~1 MB per call. Throwing instead unwinds
  * normally, and the caller reports it like any other invalid input.
  */
+/*
+ * Query cancel and statement_timeout during a long encode or decode.
+ *
+ * CHECK_FOR_INTERRUPTS() would report the cancel by longjmp, skipping the
+ * destructors of the C++ buffers being built (the leak class described at
+ * pgz_catch below). Instead, the encoders and decoders poll the pending
+ * flags at each value, record, array and row, and throw. The exception
+ * unwinds like any other error, the catch site records it with
+ * pgz_catch(), and pgz_caught() - which runs after the handler, when no
+ * C++ object is left - hands the cancel to PostgreSQL, which reports it
+ * with its usual message and SQLSTATE (e.g. 57014, "canceling statement due
+ * to statement timeout").
+ *
+ * Only cancel and terminate requests are acted on: other interrupts also
+ * set InterruptPending (barriers, memory-context logging, ...) without
+ * raising an error, and aborting the call for them would fail it for
+ * nothing. In the common case this is a single load of InterruptPending.
+ */
+static bool pgz_cancel_thrown = false;
+
+struct PgzCancelled : std::exception {
+    const char* what() const noexcept override { return "canceled"; }
+};
+
+static inline void pgz_check_cancel()
+{
+    if (unlikely(InterruptPending) && (QueryCancelPending || ProcDiePending) &&
+        INTERRUPTS_CAN_BE_PROCESSED()) {
+        pgz_cancel_thrown = true;
+        throw PgzCancelled();
+    }
+}
+
 static inline void pgz_check_stack_depth()
 {
+    pgz_check_cancel();
     if (stack_is_too_deep()) {
         throw z::DeserializationError(
             "nesting too deep (exceeds the stack depth limit set by max_stack_depth)");
@@ -506,11 +540,22 @@ static void pgz_catch(const char* what) noexcept
     }
 }
 
-// True once per pgz_catch(): reading it clears it.
-static bool pgz_caught() noexcept
+// True once per pgz_catch(): reading it clears it. If what was caught is a
+// cancel thrown by pgz_check_cancel(), it does not return: PostgreSQL
+// reports the cancel here, after the handler, with no C++ object alive.
+static bool pgz_caught()
 {
     const bool caught = pgz_caught_flag;
     pgz_caught_flag = false;
+    if (caught && pgz_cancel_thrown) {
+        pgz_cancel_thrown = false;
+        CHECK_FOR_INTERRUPTS();
+        // The request was withdrawn in the meantime (rare); the work is
+        // already abandoned, so report it as a cancel anyway.
+        ereport(ERROR,
+                (errcode(ERRCODE_QUERY_CANCELED),
+                 errmsg("canceling statement due to user request")));
+    }
     return caught;
 }
 
@@ -518,6 +563,41 @@ static bool pgz_caught() noexcept
 static const char* pgz_caught_what() noexcept
 {
     return pgz_caught_known ? pgz_caught_buf : nullptr;
+}
+
+/*
+ * Runs a SQL function's body so that a C++ exception thrown anywhere in it -
+ * a cancel from pgz_check_cancel(), or any other - unwinds the body's C++
+ * objects before it is reported. For entry points that build C++ values
+ * (generic value trees, key/value lists) outside the serializers' own try
+ * blocks: without it, an exception there would escape into PostgreSQL's C
+ * code and terminate the backend.
+ *
+ *     return pgz_guarded("cbor_from_jsonb", [&]() -> Datum { ... });
+ */
+template<class Body>
+static Datum pgz_guarded(const char* function_name, Body&& body)
+{
+    Datum result = (Datum) 0;
+    try {
+        result = body();
+    } catch (const std::exception& ex) {
+        pgz_catch(ex.what());
+    } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("%s failed", function_name),
+                     errdetail("%s", pgz_caught_what())));
+        }
+        ereport(ERROR,
+                (errcode(ERRCODE_INTERNAL_ERROR),
+                 errmsg("%s failed with unknown exception", function_name)));
+    }
+    return result;
 }
 
 // Global cache for per-schema metadata and TupleDesc lookups.
@@ -1006,6 +1086,7 @@ static z::dyn::Value jsonb_scalar_to_dynamic(const JsonbValue& v)
 
 static z::dyn::Value jsonb_token_to_dynamic(JsonbIterator** it, JsonbIteratorToken tok, JsonbValue* v)
 {
+    pgz_check_cancel();
     if (tok == WJB_BEGIN_OBJECT) {
         z::dyn::Value::Map map_entries;
         JsonbIteratorToken t = JsonbIteratorNext(it, v, false);
@@ -2157,6 +2238,7 @@ static JsonbValue* zera_value_to_jsonb(
     JsonbParseState** pstate, JsonbIteratorToken scalar_token,
     size_t depth, PgBlobArena& blob_arena)
 {
+    pgz_check_cancel();
     if (depth > 64) {
         throw z::DeserializationError("ZERA nesting depth exceeds 64");
     }
@@ -2456,6 +2538,7 @@ static inline void write_output_string(WriterT& writer, Oid typoutput, Datum val
  */
 static z::dyn::Value datum_to_dynamic(Datum value, Oid typid, bool isnull)
 {
+    pgz_check_cancel();
     if (isnull) {
         return z::dyn::Value();  // null value
     }
@@ -2569,6 +2652,7 @@ static inline std::span<const std::byte> datum_jsonb_span(Datum value)
 
 static z::dyn::Value datum_to_dynamic_cached(Datum value, bool isnull, const CachedColumn& col)
 {
+    pgz_check_cancel();
     if (isnull) {
         return z::dyn::Value();
     }
@@ -3371,6 +3455,7 @@ static inline void msgpack_write_array(
     const CachedColumn& col,
     Datum value)
 {
+    pgz_check_cancel();
     ArrayType* arr = DatumGetArrayTypeP(value);
     int ndim = ARR_NDIM(arr);
 
@@ -3673,6 +3758,7 @@ static inline void msgpack_write_record_map(
     const CachedSchema& schema,
     TupleDeformScratch* scratch)
 {
+    pgz_check_cancel();
     HeapTupleData tuple;
     tuple.t_len = HeapTupleHeaderGetDatumLength(rec);
     tuple.t_data = rec;
@@ -3832,7 +3918,7 @@ static bytea* try_serialize_msgpack_row_fast(HeapTupleHeader rec)
 
 static bytea* try_serialize_msgpack_array_fast(Datum* elements, bool* nulls, int nitems)
 {
-    std::vector<const CachedSchema*> schemas;
+    pg_vector<const CachedSchema*> schemas;  // palloc: survives a reported error without leaking
     schemas.reserve(nitems);
 
     for (int i = 0; i < nitems; i++) {
@@ -4196,6 +4282,7 @@ static inline void write_array_generic(
     const CachedColumn& col,
     Datum value)
 {
+    pgz_check_cancel();
     ArrayType* arr = DatumGetArrayTypeP(value);
     int ndim = ARR_NDIM(arr);
 
@@ -4377,6 +4464,7 @@ static inline void write_record_map_generic(
     const CachedSchema& schema,
     TupleDeformScratch* scratch)
 {
+    pgz_check_cancel();
     HeapTupleData tuple;
     tuple.t_len = HeapTupleHeaderGetDatumLength(rec);
     tuple.t_data = rec;
@@ -4457,7 +4545,7 @@ static bytea* try_serialize_cbor_row_fast(HeapTupleHeader rec)
 
 static bytea* try_serialize_cbor_array_fast(Datum* elements, bool* nulls, int nitems)
 {
-    std::vector<const CachedSchema*> schemas;
+    pg_vector<const CachedSchema*> schemas;  // palloc: survives a reported error without leaking
     schemas.reserve(nitems);
 
     for (int i = 0; i < nitems; i++) {
@@ -4594,7 +4682,7 @@ static bytea* try_serialize_ion_row_fast(HeapTupleHeader rec)
 
 static bytea* try_serialize_ion_array_fast(Datum* elements, bool* nulls, int nitems)
 {
-    std::vector<const CachedSchema*> schemas;
+    pg_vector<const CachedSchema*> schemas;  // palloc: survives a reported error without leaking
     schemas.reserve(nitems);
 
     for (int i = 0; i < nitems; i++) {
@@ -4771,7 +4859,7 @@ static bytea* try_serialize_beve_row_fast(HeapTupleHeader rec)
 
 static bytea* try_serialize_beve_array_fast(Datum* elements, bool* nulls, int nitems)
 {
-    std::vector<const CachedSchema*> schemas;
+    pg_vector<const CachedSchema*> schemas;  // palloc: survives a reported error without leaking
     schemas.reserve(nitems);
 
     for (int i = 0; i < nitems; i++) {
@@ -4969,6 +5057,7 @@ static inline void zera_write_record_map(
     const CachedSchema& schema,
     TupleDeformScratch* scratch)
 {
+    pgz_check_cancel();
     HeapTupleData tuple;
     tuple.t_len = HeapTupleHeaderGetDatumLength(rec);
     tuple.t_data = rec;
@@ -5049,7 +5138,7 @@ static bytea* try_serialize_zera_row_fast(HeapTupleHeader rec)
 
 static bytea* try_serialize_zera_array_fast(Datum* elements, bool* nulls, int nitems)
 {
-    std::vector<const CachedSchema*> schemas;
+    pg_vector<const CachedSchema*> schemas;  // palloc: survives a reported error without leaking
     schemas.reserve(nitems);
 
     for (int i = 0; i < nitems; i++) {
@@ -5173,7 +5262,7 @@ static bytea* try_serialize_flex_row_fast(HeapTupleHeader rec)
 
 static bytea* try_serialize_flex_array_fast(Datum* elements, bool* nulls, int nitems)
 {
-    std::vector<const CachedSchema*> schemas;
+    pg_vector<const CachedSchema*> schemas;  // palloc: survives a reported error without leaking
     schemas.reserve(nitems);
 
     for (int i = 0; i < nitems; i++) {
@@ -5293,6 +5382,9 @@ static inline void write_columnar_generic(
     std::fill(all_nulls.get(), all_nulls.get() + total, true);
 
     for (int i = 0; i < nitems; i++) {
+        if ((i & 1023) == 0) {
+            pgz_check_cancel();
+        }
         if (nulls[i]) {
             continue; // leaves this row's slice all-null (the null-row case)
         }
@@ -5311,6 +5403,9 @@ static inline void write_columnar_generic(
         writer.key(col.name);
         writer.begin_array(static_cast<size_t>(nitems));
         for (int i = 0; i < nitems; i++) {
+            if ((i & 1023) == 0) {
+                pgz_check_cancel();
+            }
             const size_t off = static_cast<size_t>(i) * nattrs + static_cast<size_t>(idx);
             write_scalar_generic(writer, col, all_values[off], all_nulls[off]);
         }
@@ -5331,6 +5426,9 @@ static inline void msgpack_write_columnar(
     std::fill(all_nulls.get(), all_nulls.get() + total, true);
 
     for (int i = 0; i < nitems; i++) {
+        if ((i & 1023) == 0) {
+            pgz_check_cancel();
+        }
         if (nulls[i]) {
             continue;
         }
@@ -5353,6 +5451,9 @@ static inline void msgpack_write_columnar(
         writer.key_preencoded(col.msgpack_key_ptr, col.msgpack_key_len);
         writer.begin_array(static_cast<size_t>(nitems));
         for (int i = 0; i < nitems; i++) {
+            if ((i & 1023) == 0) {
+                pgz_check_cancel();
+            }
             const size_t off = static_cast<size_t>(i) * nattrs + static_cast<size_t>(idx);
             col.msgpack_scalar_writer(writer, col, all_values[off], all_nulls[off]);
         }
@@ -5373,6 +5474,9 @@ static inline void zera_write_columnar(
     std::fill(all_nulls.get(), all_nulls.get() + total, true);
 
     for (int i = 0; i < nitems; i++) {
+        if ((i & 1023) == 0) {
+            pgz_check_cancel();
+        }
         if (nulls[i]) {
             continue;
         }
@@ -5391,6 +5495,9 @@ static inline void zera_write_columnar(
         writer.key_preencoded(col.zera_key_encoded);
         writer.begin_array(static_cast<size_t>(nitems));
         for (int i = 0; i < nitems; i++) {
+            if ((i & 1023) == 0) {
+                pgz_check_cancel();
+            }
             const size_t off = static_cast<size_t>(i) * nattrs + static_cast<size_t>(idx);
             zera_write_scalar(writer, col, all_values[off], all_nulls[off]);
         }
@@ -6098,10 +6205,12 @@ row_to_msgpack_slow(PG_FUNCTION_ARGS)
 extern "C" Datum
 msgpack_from_jsonb(PG_FUNCTION_ARGS)
 {
-    Jsonb* jb = PG_GETARG_JSONB_P(0);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_msgpack_binary(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("msgpack_from_jsonb", [&]() -> Datum {
+        Jsonb* jb = PG_GETARG_JSONB_P(0);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_msgpack_binary(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -6772,6 +6881,7 @@ static void jsonb_array_dim_collect(
 static HeapTuple populate_heaptuple_from_jsonb_container(
     JsonbContainer* container, Oid tupType, int32 tupTypmod, HeapTupleHeader base_rec)
 {
+    pgz_check_cancel();
     if (!JsonContainerIsObject(container)) {
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
@@ -7564,39 +7674,41 @@ flexbuffers_populate_recordset(PG_FUNCTION_ARGS)
 extern "C" Datum
 msgpack_build_object(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    if ((nargs % 2) != 0) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("msgpack_build_object requires an even number of arguments")));
-    }
-
-    z::dyn::Value::Map entries;
-    entries.reserve(static_cast<size_t>(nargs / 2));
-
-    for (int i = 0; i < nargs; i += 2) {
-        if (PG_ARGISNULL(i)) {
+    return pgz_guarded("msgpack_build_object", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        if ((nargs % 2) != 0) {
             ereport(ERROR,
-                    (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                     errmsg("msgpack_build_object key must not be null")));
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("msgpack_build_object requires an even number of arguments")));
         }
 
-        Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(key_typid)) {
-            key_typid = TEXTOID;
-        }
-        std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+        z::dyn::Value::Map entries;
+        entries.reserve(static_cast<size_t>(nargs / 2));
 
-        Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
-        if (!OidIsValid(val_typid)) {
-            val_typid = TEXTOID;
-        }
-        Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
-        entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
-    }
+        for (int i = 0; i < nargs; i += 2) {
+            if (PG_ARGISNULL(i)) {
+                ereport(ERROR,
+                        (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                         errmsg("msgpack_build_object key must not be null")));
+            }
 
-    bytea* result = dynamic_to_msgpack_binary(z::dyn::Value::map(std::move(entries)));
-    PG_RETURN_BYTEA_P(result);
+            Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(key_typid)) {
+                key_typid = TEXTOID;
+            }
+            std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+
+            Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
+            if (!OidIsValid(val_typid)) {
+                val_typid = TEXTOID;
+            }
+            Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
+            entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
+        }
+
+        bytea* result = dynamic_to_msgpack_binary(z::dyn::Value::map(std::move(entries)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7606,21 +7718,23 @@ msgpack_build_object(PG_FUNCTION_ARGS)
 extern "C" Datum
 msgpack_build_array(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    z::dyn::Value::Array arr;
-    arr.reserve(static_cast<size_t>(nargs));
+    return pgz_guarded("msgpack_build_array", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        z::dyn::Value::Array arr;
+        arr.reserve(static_cast<size_t>(nargs));
 
-    for (int i = 0; i < nargs; i++) {
-        Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(typid)) {
-            typid = TEXTOID;
+        for (int i = 0; i < nargs; i++) {
+            Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(typid)) {
+                typid = TEXTOID;
+            }
+            Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
+            arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
         }
-        Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
-        arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
-    }
 
-    bytea* result = dynamic_to_msgpack_binary(z::dyn::Value::array(std::move(arr)));
-    PG_RETURN_BYTEA_P(result);
+        bytea* result = dynamic_to_msgpack_binary(z::dyn::Value::array(std::move(arr)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7629,17 +7743,19 @@ msgpack_build_array(PG_FUNCTION_ARGS)
 extern "C" Datum
 msgpack_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_msgpack_binary(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("msgpack_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_msgpack_binary(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7648,17 +7764,19 @@ msgpack_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 msgpack_object_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_msgpack_binary(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("msgpack_object_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_msgpack_binary(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7671,10 +7789,12 @@ msgpack_object_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 cbor_from_jsonb(PG_FUNCTION_ARGS)
 {
-    Jsonb* jb = PG_GETARG_JSONB_P(0);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_binary<z::CBOR>(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("cbor_from_jsonb", [&]() -> Datum {
+        Jsonb* jb = PG_GETARG_JSONB_P(0);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_binary<z::CBOR>(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7684,39 +7804,41 @@ cbor_from_jsonb(PG_FUNCTION_ARGS)
 extern "C" Datum
 cbor_build_object(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    if ((nargs % 2) != 0) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("cbor_build_object requires an even number of arguments")));
-    }
-
-    z::dyn::Value::Map entries;
-    entries.reserve(static_cast<size_t>(nargs / 2));
-
-    for (int i = 0; i < nargs; i += 2) {
-        if (PG_ARGISNULL(i)) {
+    return pgz_guarded("cbor_build_object", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        if ((nargs % 2) != 0) {
             ereport(ERROR,
-                    (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                     errmsg("cbor_build_object key must not be null")));
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("cbor_build_object requires an even number of arguments")));
         }
 
-        Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(key_typid)) {
-            key_typid = TEXTOID;
-        }
-        std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+        z::dyn::Value::Map entries;
+        entries.reserve(static_cast<size_t>(nargs / 2));
 
-        Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
-        if (!OidIsValid(val_typid)) {
-            val_typid = TEXTOID;
-        }
-        Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
-        entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
-    }
+        for (int i = 0; i < nargs; i += 2) {
+            if (PG_ARGISNULL(i)) {
+                ereport(ERROR,
+                        (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                         errmsg("cbor_build_object key must not be null")));
+            }
 
-    bytea* result = dynamic_to_binary<z::CBOR>(z::dyn::Value::map(std::move(entries)));
-    PG_RETURN_BYTEA_P(result);
+            Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(key_typid)) {
+                key_typid = TEXTOID;
+            }
+            std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+
+            Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
+            if (!OidIsValid(val_typid)) {
+                val_typid = TEXTOID;
+            }
+            Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
+            entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
+        }
+
+        bytea* result = dynamic_to_binary<z::CBOR>(z::dyn::Value::map(std::move(entries)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7726,21 +7848,23 @@ cbor_build_object(PG_FUNCTION_ARGS)
 extern "C" Datum
 cbor_build_array(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    z::dyn::Value::Array arr;
-    arr.reserve(static_cast<size_t>(nargs));
+    return pgz_guarded("cbor_build_array", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        z::dyn::Value::Array arr;
+        arr.reserve(static_cast<size_t>(nargs));
 
-    for (int i = 0; i < nargs; i++) {
-        Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(typid)) {
-            typid = TEXTOID;
+        for (int i = 0; i < nargs; i++) {
+            Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(typid)) {
+                typid = TEXTOID;
+            }
+            Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
+            arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
         }
-        Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
-        arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
-    }
 
-    bytea* result = dynamic_to_binary<z::CBOR>(z::dyn::Value::array(std::move(arr)));
-    PG_RETURN_BYTEA_P(result);
+        bytea* result = dynamic_to_binary<z::CBOR>(z::dyn::Value::array(std::move(arr)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7749,17 +7873,19 @@ cbor_build_array(PG_FUNCTION_ARGS)
 extern "C" Datum
 cbor_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_binary<z::CBOR>(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("cbor_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_binary<z::CBOR>(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7768,17 +7894,19 @@ cbor_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 cbor_object_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_binary<z::CBOR>(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("cbor_object_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_binary<z::CBOR>(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7791,10 +7919,12 @@ cbor_object_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 ion_from_jsonb(PG_FUNCTION_ARGS)
 {
-    Jsonb* jb = PG_GETARG_JSONB_P(0);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_ion_binary(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("ion_from_jsonb", [&]() -> Datum {
+        Jsonb* jb = PG_GETARG_JSONB_P(0);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_ion_binary(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7804,39 +7934,41 @@ ion_from_jsonb(PG_FUNCTION_ARGS)
 extern "C" Datum
 ion_build_object(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    if ((nargs % 2) != 0) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("ion_build_object requires an even number of arguments")));
-    }
-
-    z::dyn::Value::Map entries;
-    entries.reserve(static_cast<size_t>(nargs / 2));
-
-    for (int i = 0; i < nargs; i += 2) {
-        if (PG_ARGISNULL(i)) {
+    return pgz_guarded("ion_build_object", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        if ((nargs % 2) != 0) {
             ereport(ERROR,
-                    (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                     errmsg("ion_build_object key must not be null")));
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("ion_build_object requires an even number of arguments")));
         }
 
-        Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(key_typid)) {
-            key_typid = TEXTOID;
-        }
-        std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+        z::dyn::Value::Map entries;
+        entries.reserve(static_cast<size_t>(nargs / 2));
 
-        Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
-        if (!OidIsValid(val_typid)) {
-            val_typid = TEXTOID;
-        }
-        Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
-        entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
-    }
+        for (int i = 0; i < nargs; i += 2) {
+            if (PG_ARGISNULL(i)) {
+                ereport(ERROR,
+                        (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                         errmsg("ion_build_object key must not be null")));
+            }
 
-    bytea* result = dynamic_to_ion_binary(z::dyn::Value::map(std::move(entries)));
-    PG_RETURN_BYTEA_P(result);
+            Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(key_typid)) {
+                key_typid = TEXTOID;
+            }
+            std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+
+            Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
+            if (!OidIsValid(val_typid)) {
+                val_typid = TEXTOID;
+            }
+            Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
+            entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
+        }
+
+        bytea* result = dynamic_to_ion_binary(z::dyn::Value::map(std::move(entries)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7846,21 +7978,23 @@ ion_build_object(PG_FUNCTION_ARGS)
 extern "C" Datum
 ion_build_array(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    z::dyn::Value::Array arr;
-    arr.reserve(static_cast<size_t>(nargs));
+    return pgz_guarded("ion_build_array", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        z::dyn::Value::Array arr;
+        arr.reserve(static_cast<size_t>(nargs));
 
-    for (int i = 0; i < nargs; i++) {
-        Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(typid)) {
-            typid = TEXTOID;
+        for (int i = 0; i < nargs; i++) {
+            Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(typid)) {
+                typid = TEXTOID;
+            }
+            Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
+            arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
         }
-        Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
-        arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
-    }
 
-    bytea* result = dynamic_to_ion_binary(z::dyn::Value::array(std::move(arr)));
-    PG_RETURN_BYTEA_P(result);
+        bytea* result = dynamic_to_ion_binary(z::dyn::Value::array(std::move(arr)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7869,17 +8003,19 @@ ion_build_array(PG_FUNCTION_ARGS)
 extern "C" Datum
 ion_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_ion_binary(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("ion_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_ion_binary(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7888,17 +8024,19 @@ ion_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 ion_object_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_ion_binary(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("ion_object_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_ion_binary(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7923,10 +8061,12 @@ ion_object_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 bson_from_jsonb(PG_FUNCTION_ARGS)
 {
-    Jsonb* jb = PG_GETARG_JSONB_P(0);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_bson_binary(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("bson_from_jsonb", [&]() -> Datum {
+        Jsonb* jb = PG_GETARG_JSONB_P(0);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_bson_binary(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7936,39 +8076,41 @@ bson_from_jsonb(PG_FUNCTION_ARGS)
 extern "C" Datum
 bson_build_object(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    if ((nargs % 2) != 0) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("bson_build_object requires an even number of arguments")));
-    }
-
-    z::dyn::Value::Map entries;
-    entries.reserve(static_cast<size_t>(nargs / 2));
-
-    for (int i = 0; i < nargs; i += 2) {
-        if (PG_ARGISNULL(i)) {
+    return pgz_guarded("bson_build_object", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        if ((nargs % 2) != 0) {
             ereport(ERROR,
-                    (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                     errmsg("bson_build_object key must not be null")));
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("bson_build_object requires an even number of arguments")));
         }
 
-        Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(key_typid)) {
-            key_typid = TEXTOID;
-        }
-        std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+        z::dyn::Value::Map entries;
+        entries.reserve(static_cast<size_t>(nargs / 2));
 
-        Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
-        if (!OidIsValid(val_typid)) {
-            val_typid = TEXTOID;
-        }
-        Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
-        entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
-    }
+        for (int i = 0; i < nargs; i += 2) {
+            if (PG_ARGISNULL(i)) {
+                ereport(ERROR,
+                        (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                         errmsg("bson_build_object key must not be null")));
+            }
 
-    bytea* result = dynamic_to_bson_binary(z::dyn::Value::map(std::move(entries)));
-    PG_RETURN_BYTEA_P(result);
+            Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(key_typid)) {
+                key_typid = TEXTOID;
+            }
+            std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+
+            Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
+            if (!OidIsValid(val_typid)) {
+                val_typid = TEXTOID;
+            }
+            Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
+            entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
+        }
+
+        bytea* result = dynamic_to_bson_binary(z::dyn::Value::map(std::move(entries)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -7977,17 +8119,19 @@ bson_build_object(PG_FUNCTION_ARGS)
 extern "C" Datum
 bson_object_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_bson_binary(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("bson_object_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_bson_binary(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8000,10 +8144,12 @@ bson_object_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 beve_from_jsonb(PG_FUNCTION_ARGS)
 {
-    Jsonb* jb = PG_GETARG_JSONB_P(0);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_beve_binary(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("beve_from_jsonb", [&]() -> Datum {
+        Jsonb* jb = PG_GETARG_JSONB_P(0);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_beve_binary(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8013,39 +8159,41 @@ beve_from_jsonb(PG_FUNCTION_ARGS)
 extern "C" Datum
 beve_build_object(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    if ((nargs % 2) != 0) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("beve_build_object requires an even number of arguments")));
-    }
-
-    z::dyn::Value::Map entries;
-    entries.reserve(static_cast<size_t>(nargs / 2));
-
-    for (int i = 0; i < nargs; i += 2) {
-        if (PG_ARGISNULL(i)) {
+    return pgz_guarded("beve_build_object", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        if ((nargs % 2) != 0) {
             ereport(ERROR,
-                    (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                     errmsg("beve_build_object key must not be null")));
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("beve_build_object requires an even number of arguments")));
         }
 
-        Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(key_typid)) {
-            key_typid = TEXTOID;
-        }
-        std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+        z::dyn::Value::Map entries;
+        entries.reserve(static_cast<size_t>(nargs / 2));
 
-        Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
-        if (!OidIsValid(val_typid)) {
-            val_typid = TEXTOID;
-        }
-        Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
-        entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
-    }
+        for (int i = 0; i < nargs; i += 2) {
+            if (PG_ARGISNULL(i)) {
+                ereport(ERROR,
+                        (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                         errmsg("beve_build_object key must not be null")));
+            }
 
-    bytea* result = dynamic_to_beve_binary(z::dyn::Value::map(std::move(entries)));
-    PG_RETURN_BYTEA_P(result);
+            Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(key_typid)) {
+                key_typid = TEXTOID;
+            }
+            std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+
+            Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
+            if (!OidIsValid(val_typid)) {
+                val_typid = TEXTOID;
+            }
+            Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
+            entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
+        }
+
+        bytea* result = dynamic_to_beve_binary(z::dyn::Value::map(std::move(entries)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8055,21 +8203,23 @@ beve_build_object(PG_FUNCTION_ARGS)
 extern "C" Datum
 beve_build_array(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    z::dyn::Value::Array arr;
-    arr.reserve(static_cast<size_t>(nargs));
+    return pgz_guarded("beve_build_array", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        z::dyn::Value::Array arr;
+        arr.reserve(static_cast<size_t>(nargs));
 
-    for (int i = 0; i < nargs; i++) {
-        Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(typid)) {
-            typid = TEXTOID;
+        for (int i = 0; i < nargs; i++) {
+            Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(typid)) {
+                typid = TEXTOID;
+            }
+            Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
+            arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
         }
-        Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
-        arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
-    }
 
-    bytea* result = dynamic_to_beve_binary(z::dyn::Value::array(std::move(arr)));
-    PG_RETURN_BYTEA_P(result);
+        bytea* result = dynamic_to_beve_binary(z::dyn::Value::array(std::move(arr)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8078,17 +8228,19 @@ beve_build_array(PG_FUNCTION_ARGS)
 extern "C" Datum
 beve_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_beve_binary(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("beve_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_beve_binary(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8097,17 +8249,19 @@ beve_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 beve_object_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_beve_binary(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("beve_object_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_beve_binary(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8120,10 +8274,12 @@ beve_object_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 zera_from_jsonb(PG_FUNCTION_ARGS)
 {
-    Jsonb* jb = PG_GETARG_JSONB_P(0);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_binary<z::Zera>(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("zera_from_jsonb", [&]() -> Datum {
+        Jsonb* jb = PG_GETARG_JSONB_P(0);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_binary<z::Zera>(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8133,39 +8289,41 @@ zera_from_jsonb(PG_FUNCTION_ARGS)
 extern "C" Datum
 zera_build_object(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    if ((nargs % 2) != 0) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("zera_build_object requires an even number of arguments")));
-    }
-
-    z::dyn::Value::Map entries;
-    entries.reserve(static_cast<size_t>(nargs / 2));
-
-    for (int i = 0; i < nargs; i += 2) {
-        if (PG_ARGISNULL(i)) {
+    return pgz_guarded("zera_build_object", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        if ((nargs % 2) != 0) {
             ereport(ERROR,
-                    (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                     errmsg("zera_build_object key must not be null")));
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("zera_build_object requires an even number of arguments")));
         }
 
-        Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(key_typid)) {
-            key_typid = TEXTOID;
-        }
-        std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+        z::dyn::Value::Map entries;
+        entries.reserve(static_cast<size_t>(nargs / 2));
 
-        Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
-        if (!OidIsValid(val_typid)) {
-            val_typid = TEXTOID;
-        }
-        Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
-        entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
-    }
+        for (int i = 0; i < nargs; i += 2) {
+            if (PG_ARGISNULL(i)) {
+                ereport(ERROR,
+                        (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                         errmsg("zera_build_object key must not be null")));
+            }
 
-    bytea* result = dynamic_to_binary<z::Zera>(z::dyn::Value::map(std::move(entries)));
-    PG_RETURN_BYTEA_P(result);
+            Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(key_typid)) {
+                key_typid = TEXTOID;
+            }
+            std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+
+            Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
+            if (!OidIsValid(val_typid)) {
+                val_typid = TEXTOID;
+            }
+            Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
+            entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
+        }
+
+        bytea* result = dynamic_to_binary<z::Zera>(z::dyn::Value::map(std::move(entries)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8175,21 +8333,23 @@ zera_build_object(PG_FUNCTION_ARGS)
 extern "C" Datum
 zera_build_array(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    z::dyn::Value::Array arr;
-    arr.reserve(static_cast<size_t>(nargs));
+    return pgz_guarded("zera_build_array", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        z::dyn::Value::Array arr;
+        arr.reserve(static_cast<size_t>(nargs));
 
-    for (int i = 0; i < nargs; i++) {
-        Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(typid)) {
-            typid = TEXTOID;
+        for (int i = 0; i < nargs; i++) {
+            Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(typid)) {
+                typid = TEXTOID;
+            }
+            Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
+            arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
         }
-        Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
-        arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
-    }
 
-    bytea* result = dynamic_to_binary<z::Zera>(z::dyn::Value::array(std::move(arr)));
-    PG_RETURN_BYTEA_P(result);
+        bytea* result = dynamic_to_binary<z::Zera>(z::dyn::Value::array(std::move(arr)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8198,17 +8358,19 @@ zera_build_array(PG_FUNCTION_ARGS)
 extern "C" Datum
 zera_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_binary<z::Zera>(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("zera_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_binary<z::Zera>(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8217,17 +8379,19 @@ zera_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 zera_object_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_binary<z::Zera>(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("zera_object_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_binary<z::Zera>(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8240,10 +8404,12 @@ zera_object_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 flexbuffers_from_jsonb(PG_FUNCTION_ARGS)
 {
-    Jsonb* jb = PG_GETARG_JSONB_P(0);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_binary<z::Flex>(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("flexbuffers_from_jsonb", [&]() -> Datum {
+        Jsonb* jb = PG_GETARG_JSONB_P(0);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_binary<z::Flex>(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8253,39 +8419,41 @@ flexbuffers_from_jsonb(PG_FUNCTION_ARGS)
 extern "C" Datum
 flexbuffers_build_object(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    if ((nargs % 2) != 0) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("flexbuffers_build_object requires an even number of arguments")));
-    }
-
-    z::dyn::Value::Map entries;
-    entries.reserve(static_cast<size_t>(nargs / 2));
-
-    for (int i = 0; i < nargs; i += 2) {
-        if (PG_ARGISNULL(i)) {
+    return pgz_guarded("flexbuffers_build_object", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        if ((nargs % 2) != 0) {
             ereport(ERROR,
-                    (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                     errmsg("flexbuffers_build_object key must not be null")));
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("flexbuffers_build_object requires an even number of arguments")));
         }
 
-        Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(key_typid)) {
-            key_typid = TEXTOID;
-        }
-        std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+        z::dyn::Value::Map entries;
+        entries.reserve(static_cast<size_t>(nargs / 2));
 
-        Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
-        if (!OidIsValid(val_typid)) {
-            val_typid = TEXTOID;
-        }
-        Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
-        entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
-    }
+        for (int i = 0; i < nargs; i += 2) {
+            if (PG_ARGISNULL(i)) {
+                ereport(ERROR,
+                        (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                         errmsg("flexbuffers_build_object key must not be null")));
+            }
 
-    bytea* result = dynamic_to_binary<z::Flex>(z::dyn::Value::map(std::move(entries)));
-    PG_RETURN_BYTEA_P(result);
+            Oid key_typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(key_typid)) {
+                key_typid = TEXTOID;
+            }
+            std::string key = datum_to_string_output(PG_GETARG_DATUM(i), key_typid);
+
+            Oid val_typid = get_fn_expr_argtype(fcinfo->flinfo, i + 1);
+            if (!OidIsValid(val_typid)) {
+                val_typid = TEXTOID;
+            }
+            Datum val = (i + 1 < nargs && !PG_ARGISNULL(i + 1)) ? PG_GETARG_DATUM(i + 1) : (Datum) 0;
+            entries.emplace_back(std::move(key), datum_to_dynamic(val, val_typid, PG_ARGISNULL(i + 1)));
+        }
+
+        bytea* result = dynamic_to_binary<z::Flex>(z::dyn::Value::map(std::move(entries)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8295,21 +8463,23 @@ flexbuffers_build_object(PG_FUNCTION_ARGS)
 extern "C" Datum
 flexbuffers_build_array(PG_FUNCTION_ARGS)
 {
-    const int nargs = PG_NARGS();
-    z::dyn::Value::Array arr;
-    arr.reserve(static_cast<size_t>(nargs));
+    return pgz_guarded("flexbuffers_build_array", [&]() -> Datum {
+        const int nargs = PG_NARGS();
+        z::dyn::Value::Array arr;
+        arr.reserve(static_cast<size_t>(nargs));
 
-    for (int i = 0; i < nargs; i++) {
-        Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
-        if (!OidIsValid(typid)) {
-            typid = TEXTOID;
+        for (int i = 0; i < nargs; i++) {
+            Oid typid = get_fn_expr_argtype(fcinfo->flinfo, i);
+            if (!OidIsValid(typid)) {
+                typid = TEXTOID;
+            }
+            Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
+            arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
         }
-        Datum val = (!PG_ARGISNULL(i)) ? PG_GETARG_DATUM(i) : (Datum) 0;
-        arr.push_back(datum_to_dynamic(val, typid, PG_ARGISNULL(i)));
-    }
 
-    bytea* result = dynamic_to_binary<z::Flex>(z::dyn::Value::array(std::move(arr)));
-    PG_RETURN_BYTEA_P(result);
+        bytea* result = dynamic_to_binary<z::Flex>(z::dyn::Value::array(std::move(arr)));
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8318,17 +8488,19 @@ flexbuffers_build_array(PG_FUNCTION_ARGS)
 extern "C" Datum
 flexbuffers_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_binary<z::Flex>(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("flexbuffers_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_binary<z::Flex>(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8337,17 +8509,19 @@ flexbuffers_agg_final(PG_FUNCTION_ARGS)
 extern "C" Datum
 flexbuffers_object_agg_final(PG_FUNCTION_ARGS)
 {
-    if (PG_ARGISNULL(0)) {
-        PG_RETURN_NULL();
-    }
-    Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
-    if (DatumGetPointer(agg) == nullptr) {
-        PG_RETURN_NULL();
-    }
-    Jsonb* jb = DatumGetJsonbP(agg);
-    z::dyn::Value v = jsonb_to_dynamic(jb);
-    bytea* result = dynamic_to_binary<z::Flex>(v);
-    PG_RETURN_BYTEA_P(result);
+    return pgz_guarded("flexbuffers_object_agg_final", [&]() -> Datum {
+        if (PG_ARGISNULL(0)) {
+            PG_RETURN_NULL();
+        }
+        Datum agg = DirectFunctionCall1(jsonb_object_agg_finalfn, PG_GETARG_DATUM(0));
+        if (DatumGetPointer(agg) == nullptr) {
+            PG_RETURN_NULL();
+        }
+        Jsonb* jb = DatumGetJsonbP(agg);
+        z::dyn::Value v = jsonb_to_dynamic(jb);
+        bytea* result = dynamic_to_binary<z::Flex>(v);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8441,16 +8615,18 @@ row_to_beve(PG_FUNCTION_ARGS)
 extern "C" Datum
 rows_to_flexbuffers(PG_FUNCTION_ARGS)
 {
-    ArrayType* arr;
-    bytea* result;
+    return pgz_guarded("rows_to_flexbuffers", [&]() -> Datum {
+        ArrayType* arr;
+        bytea* result;
 
-    // Get the array argument
-    arr = PG_GETARG_ARRAYTYPE_P(0);
+        // Get the array argument
+        arr = PG_GETARG_ARRAYTYPE_P(0);
 
-    // Convert to FlexBuffers array
-    result = array_to_binary<z::Flex>(arr);
+        // Convert to FlexBuffers array
+        result = array_to_binary<z::Flex>(arr);
 
-    PG_RETURN_BYTEA_P(result);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8459,16 +8635,18 @@ rows_to_flexbuffers(PG_FUNCTION_ARGS)
 extern "C" Datum
 rows_to_msgpack(PG_FUNCTION_ARGS)
 {
-    ArrayType* arr;
-    bytea* result;
+    return pgz_guarded("rows_to_msgpack", [&]() -> Datum {
+        ArrayType* arr;
+        bytea* result;
 
-    // Get the array argument
-    arr = PG_GETARG_ARRAYTYPE_P(0);
+        // Get the array argument
+        arr = PG_GETARG_ARRAYTYPE_P(0);
 
-    // Convert to MessagePack array
-    result = array_to_binary<z::MsgPack>(arr);
+        // Convert to MessagePack array
+        result = array_to_binary<z::MsgPack>(arr);
 
-    PG_RETURN_BYTEA_P(result);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8478,12 +8656,14 @@ rows_to_msgpack(PG_FUNCTION_ARGS)
 extern "C" Datum
 rows_to_msgpack_slow(PG_FUNCTION_ARGS)
 {
-    ArrayType* arr;
-    bytea* result;
+    return pgz_guarded("rows_to_msgpack_slow", [&]() -> Datum {
+        ArrayType* arr;
+        bytea* result;
 
-    arr = PG_GETARG_ARRAYTYPE_P(0);
-    result = array_to_binary_slow<z::MsgPack>(arr);
-    PG_RETURN_BYTEA_P(result);
+        arr = PG_GETARG_ARRAYTYPE_P(0);
+        result = array_to_binary_slow<z::MsgPack>(arr);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8492,16 +8672,18 @@ rows_to_msgpack_slow(PG_FUNCTION_ARGS)
 extern "C" Datum
 rows_to_cbor(PG_FUNCTION_ARGS)
 {
-    ArrayType* arr;
-    bytea* result;
+    return pgz_guarded("rows_to_cbor", [&]() -> Datum {
+        ArrayType* arr;
+        bytea* result;
 
-    // Get the array argument
-    arr = PG_GETARG_ARRAYTYPE_P(0);
+        // Get the array argument
+        arr = PG_GETARG_ARRAYTYPE_P(0);
 
-    // Convert to CBOR array
-    result = array_to_binary<z::CBOR>(arr);
+        // Convert to CBOR array
+        result = array_to_binary<z::CBOR>(arr);
 
-    PG_RETURN_BYTEA_P(result);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8510,16 +8692,18 @@ rows_to_cbor(PG_FUNCTION_ARGS)
 extern "C" Datum
 rows_to_zera(PG_FUNCTION_ARGS)
 {
-    ArrayType* arr;
-    bytea* result;
+    return pgz_guarded("rows_to_zera", [&]() -> Datum {
+        ArrayType* arr;
+        bytea* result;
 
-    // Get the array argument
-    arr = PG_GETARG_ARRAYTYPE_P(0);
+        // Get the array argument
+        arr = PG_GETARG_ARRAYTYPE_P(0);
 
-    // Convert to ZERA array
-    result = array_to_binary<z::Zera>(arr);
+        // Convert to ZERA array
+        result = array_to_binary<z::Zera>(arr);
 
-    PG_RETURN_BYTEA_P(result);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8533,16 +8717,18 @@ rows_to_zera(PG_FUNCTION_ARGS)
 extern "C" Datum
 rows_to_ion(PG_FUNCTION_ARGS)
 {
-    ArrayType* arr;
-    bytea* result;
+    return pgz_guarded("rows_to_ion", [&]() -> Datum {
+        ArrayType* arr;
+        bytea* result;
 
-    // Get the array argument
-    arr = PG_GETARG_ARRAYTYPE_P(0);
+        // Get the array argument
+        arr = PG_GETARG_ARRAYTYPE_P(0);
 
-    // Convert to Ion array
-    result = array_to_binary<z::Ion>(arr);
+        // Convert to Ion array
+        result = array_to_binary<z::Ion>(arr);
 
-    PG_RETURN_BYTEA_P(result);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*
@@ -8551,16 +8737,18 @@ rows_to_ion(PG_FUNCTION_ARGS)
 extern "C" Datum
 rows_to_beve(PG_FUNCTION_ARGS)
 {
-    ArrayType* arr;
-    bytea* result;
+    return pgz_guarded("rows_to_beve", [&]() -> Datum {
+        ArrayType* arr;
+        bytea* result;
 
-    // Get the array argument
-    arr = PG_GETARG_ARRAYTYPE_P(0);
+        // Get the array argument
+        arr = PG_GETARG_ARRAYTYPE_P(0);
 
-    // Convert to BEVE array
-    result = array_to_binary<z::Beve>(arr);
+        // Convert to BEVE array
+        result = array_to_binary<z::Beve>(arr);
 
-    PG_RETURN_BYTEA_P(result);
+        PG_RETURN_BYTEA_P(result);
+    });
 }
 
 /*

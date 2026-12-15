@@ -280,6 +280,11 @@ result format. Benchmark output under `results/` is intentionally untracked.
   empirically, not a deliberate stream-semantics choice the way Ion's is --
   `beve_to_jsonb`/`beve_populate_record(set)` simply decode the leading
   document and silently ignore anything appended after it.
+- **Query cancel and `statement_timeout` stop encodes and decodes at the
+  next value, row, or array**, with PostgreSQL's usual error. Two parts are
+  not interruptible: PostgreSQL's own reading and decompressing of a large
+  argument before the function starts, and the final BSON write inside
+  jsoncons (`bson_*`), which runs to completion once started.
 
 ## Changelog
 
