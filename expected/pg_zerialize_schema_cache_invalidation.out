@@ -1,0 +1,36 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_lock s2_msgpack s1_commit
+step s1_lock: BEGIN; LOCK TABLE inner_tbl IN ACCESS EXCLUSIVE MODE; CREATE TABLE junk (x int);
+step s2_msgpack: SELECT id, msgpack_to_jsonb(row_to_msgpack(o)) FROM outer_tbl o ORDER BY id; <waiting ...>
+step s1_commit: COMMIT;
+step s2_msgpack: <... completed>
+id|msgpack_to_jsonb                                                                   
+--+-----------------------------------------------------------------------------------
+ 1|{"m": "ok", "n": {"a": 1, "b": "x"}, "id": 1, "ns": [{"a": 10, "b": "p"}]}         
+ 2|{"m": "happy", "n": {"a": 2, "b": "y"}, "id": 2, "ns": [{"a": 20, "b": "q"}, null]}
+(2 rows)
+
+
+starting permutation: s1_lock s2_cbor s1_commit
+step s1_lock: BEGIN; LOCK TABLE inner_tbl IN ACCESS EXCLUSIVE MODE; CREATE TABLE junk (x int);
+step s2_cbor: SELECT id, cbor_to_jsonb(row_to_cbor(o)) FROM outer_tbl o ORDER BY id; <waiting ...>
+step s1_commit: COMMIT;
+step s2_cbor: <... completed>
+id|cbor_to_jsonb                                                                      
+--+-----------------------------------------------------------------------------------
+ 1|{"m": "ok", "n": {"a": 1, "b": "x"}, "id": 1, "ns": [{"a": 10, "b": "p"}]}         
+ 2|{"m": "happy", "n": {"a": 2, "b": "y"}, "id": 2, "ns": [{"a": 20, "b": "q"}, null]}
+(2 rows)
+
+
+starting permutation: s1_lock s2_zera_rows s1_commit
+step s1_lock: BEGIN; LOCK TABLE inner_tbl IN ACCESS EXCLUSIVE MODE; CREATE TABLE junk (x int);
+step s2_zera_rows: SELECT zera_to_jsonb(rows_to_zera(array_agg(o ORDER BY id))) FROM outer_tbl o; <waiting ...>
+step s1_commit: COMMIT;
+step s2_zera_rows: <... completed>
+zera_to_jsonb                                                                                                                                                    
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+[{"m": "ok", "n": {"a": 1, "b": "x"}, "id": 1, "ns": [{"a": 10, "b": "p"}]}, {"m": "happy", "n": {"a": 2, "b": "y"}, "id": 2, "ns": [{"a": 20, "b": "q"}, null]}]
+(1 row)
+

@@ -23,6 +23,7 @@ extern "C" {
 #include "utils/timestamp.h"
 #include "access/tupdesc.h"
 #include "access/htup_details.h"
+#include "access/xact.h"
 #include "executor/spi.h"
 #include "utils/tuplestore.h"
 #include "utils/syscache.h"
@@ -441,36 +442,162 @@ public:
     }
 };
 
+/*
+ * Stack-depth guard for the recursive decoders. check_stack_depth() reports
+ * by ereport(ERROR), whose longjmp skips the destructors of every C++ frame
+ * on the way out; with one heap-allocated key set per nested map level, a
+ * deeply nested document leaked ~1 MB per call. Throwing instead unwinds
+ * normally, and the caller reports it like any other invalid input.
+ */
+static inline void pgz_check_stack_depth()
+{
+    if (stack_is_too_deep()) {
+        throw z::DeserializationError(
+            "nesting too deep (exceeds the stack depth limit set by max_stack_depth)");
+    }
+}
+
+/*
+ * std allocator backed by the current PostgreSQL memory context, for
+ * containers in code that can raise PostgreSQL errors (type input
+ * functions, construct_md_array, ...): their longjmp skips destructors,
+ * but memory-context cleanup still frees what these allocated.
+ */
+template<class T>
+struct PgAllocator {
+    using value_type = T;
+    PgAllocator() noexcept = default;
+    template<class U> PgAllocator(const PgAllocator<U>&) noexcept {}
+    T* allocate(std::size_t n)
+    {
+        return static_cast<T*>(palloc_extended(n * sizeof(T), MCXT_ALLOC_HUGE));
+    }
+    void deallocate(T* p, std::size_t) noexcept { pfree(p); }
+    template<class U> bool operator==(const PgAllocator<U>&) const noexcept { return true; }
+};
+template<class T>
+using pg_vector = std::vector<T, PgAllocator<T>>;
+
+/*
+ * C++ exceptions -> PostgreSQL errors.
+ *
+ * ereport(ERROR) leaves by longjmp. Raised from inside a catch handler, it
+ * skips the C++ runtime's end-of-handler step, so the exception object and
+ * its message are never freed (~230 bytes per error, without bound in a
+ * long-lived backend that keeps receiving bad input). So handlers only
+ * record the exception's message with pgz_catch(), and the ereport is
+ * raised after the handler has finished:
+ *
+ *     try { ... }
+ *     catch (const std::exception& ex) { pgz_catch(ex.what()); }
+ *     catch (...) { pgz_catch(nullptr); }
+ *     if (pgz_caught()) { ...ereport(ERROR, ... pgz_caught_what() ...); }
+ */
+static bool pgz_caught_flag = false;
+static bool pgz_caught_known = false;
+static char pgz_caught_buf[1024];
+
+static void pgz_catch(const char* what) noexcept
+{
+    pgz_caught_flag = true;
+    pgz_caught_known = (what != nullptr);
+    if (what != nullptr) {
+        strlcpy(pgz_caught_buf, what, sizeof(pgz_caught_buf));
+    }
+}
+
+// True once per pgz_catch(): reading it clears it.
+static bool pgz_caught() noexcept
+{
+    const bool caught = pgz_caught_flag;
+    pgz_caught_flag = false;
+    return caught;
+}
+
+// The caught std::exception's message, or nullptr for a non-std exception.
+static const char* pgz_caught_what() noexcept
+{
+    return pgz_caught_known ? pgz_caught_buf : nullptr;
+}
+
 // Global cache for per-schema metadata and TupleDesc lookups.
 static std::unordered_map<TypeCacheKey, CachedSchema> schema_cache;
 static std::unordered_map<Oid, std::string> enum_label_cache;
 
-static inline void clear_tupdesc_cache()
+/*
+ * Cache invalidation.
+ *
+ * Catalog invalidations are processed whenever this backend takes a new
+ * lock, which can happen in the middle of a serialization: e.g. the first
+ * lookup of a nested composite type opens that type's relation. Callers
+ * hold references into both caches across such lookups (a row's
+ * CachedSchema while its nested schemas are fetched; an enum label's
+ * string_view), so the invalidation callbacks must not free anything.
+ * They only mark the caches stale; the next lookup moves every entry out
+ * of the maps with extract(), which keeps each node at the same address,
+ * and the detached entries are freed at the end of the transaction, when
+ * no serialization can still be using them.
+ *
+ * (Clearing the maps directly from the callbacks was a use-after-free: a
+ * concurrent session's DDL, committed while this backend waited for a lock
+ * on a nested type's relation, freed the outer row's schema mid-walk.)
+ */
+static bool caches_stale = false;
+static std::vector<decltype(schema_cache)::node_type> retired_schemas;
+static std::vector<decltype(enum_label_cache)::node_type> retired_enum_labels;
+
+static void retire_stale_caches()
 {
-    for (auto& entry : schema_cache) {
-        FreeTupleDesc(entry.second.tupdesc);
+    if (!caches_stale) {
+        return;
     }
-    schema_cache.clear();
-    enum_label_cache.clear();
+    caches_stale = false;
+    while (!schema_cache.empty()) {
+        retired_schemas.push_back(schema_cache.extract(schema_cache.begin()));
+    }
+    while (!enum_label_cache.empty()) {
+        retired_enum_labels.push_back(enum_label_cache.extract(enum_label_cache.begin()));
+    }
 }
 
-/*
- * Invalidate cached tuple descriptors when catalog/relcache changes occur.
- * This avoids stale descriptors after ALTER TABLE/TYPE.
- */
+static void free_retired_caches()
+{
+    for (auto& node : retired_schemas) {
+        FreeTupleDesc(node.mapped().tupdesc);
+    }
+    retired_schemas.clear();
+    retired_enum_labels.clear();
+}
+
 static void tupdesc_syscache_callback(Datum arg, int cacheid, uint32 hashvalue)
 {
     (void)arg;
     (void)cacheid;
     (void)hashvalue;
-    clear_tupdesc_cache();
+    caches_stale = true;
 }
 
 static void tupdesc_relcache_callback(Datum arg, Oid relid)
 {
     (void)arg;
     (void)relid;
-    clear_tupdesc_cache();
+    caches_stale = true;
+}
+
+static void retired_caches_xact_callback(XactEvent event, void* arg)
+{
+    (void)arg;
+    switch (event) {
+        case XACT_EVENT_COMMIT:
+        case XACT_EVENT_ABORT:
+        case XACT_EVENT_PARALLEL_COMMIT:
+        case XACT_EVENT_PARALLEL_ABORT:
+        case XACT_EVENT_PREPARE:
+            free_retired_caches();
+            break;
+        default:
+            break;
+    }
 }
 
 extern "C" void
@@ -507,6 +634,7 @@ _PG_init(void)
     CacheRegisterSyscacheCallback(ATTNUM, tupdesc_syscache_callback, (Datum) 0);
     CacheRegisterSyscacheCallback(ENUMOID, tupdesc_syscache_callback, (Datum) 0);
     CacheRegisterRelcacheCallback(tupdesc_relcache_callback, (Datum) 0);
+    RegisterXactCallback(retired_caches_xact_callback, nullptr);
 }
 
 /*
@@ -577,6 +705,7 @@ static ConverterKind classify_type(Oid typid)
  */
 static const CachedSchema& get_cached_schema(Oid tupType, int32 tupTypmod)
 {
+    retire_stale_caches();
     TypeCacheKey key{tupType, tupTypmod};
 
     auto it = schema_cache.find(key);
@@ -945,7 +1074,7 @@ static inline bool msgpack_marker_is_string(uint8_t marker)
 
 static size_t msgpack_validate_value(std::span<const uint8_t> data, size_t pos)
 {
-    check_stack_depth();
+    pgz_check_stack_depth();
     msgpack_require_bytes(data, pos, 1);
     const uint8_t marker = data[pos++];
 
@@ -1231,7 +1360,7 @@ static JsonbValue* reader_value_to_jsonb(
     JsonbParseState** pstate, JsonbIteratorToken scalar_token,
     const V& value, std::deque<std::string>& blob_arena)
 {
-    check_stack_depth();
+    pgz_check_stack_depth();
     if (value.isBlob()) {
         pushJsonbValue(pstate, WJB_BEGIN_ARRAY, nullptr);
 
@@ -1376,7 +1505,7 @@ static JsonbValue* flex_value_to_jsonb(
     JsonbParseState** pstate, JsonbIteratorToken scalar_token,
     std::deque<std::string>& blob_arena)
 {
-    check_stack_depth();
+    pgz_check_stack_depth();
     JsonbValue* result = nullptr;
     if (value.IsMap()) {
         auto map = value.AsMap();
@@ -1746,7 +1875,7 @@ static size_t cbor_value_to_jsonb(
     JsonbParseState** pstate, JsonbIteratorToken scalar_token,
     std::deque<std::string>& blob_arena, JsonbValue** out_value)
 {
-    check_stack_depth();
+    pgz_check_stack_depth();
     CborHead head = cbor_read_head(data, pos);
 
     if (head.major <= 1 && head.indefinite) {
@@ -2207,6 +2336,7 @@ static inline std::string char_to_owned_string(Datum value)
 
 static inline std::string_view enum_label_view(Datum value)
 {
+    retire_stale_caches();
     Oid enum_value = DatumGetObjectId(value);
     auto cached = enum_label_cache.find(enum_value);
     if (cached != enum_label_cache.end()) {
@@ -3626,12 +3756,18 @@ static bytea* try_serialize_msgpack_row_fast(HeapTupleHeader rec)
         return msgpack_result_from_reusable_root(rs);
     } catch (const std::exception& ex) {
         msgpack_sbuffer_clear(&rs.sbuf);
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast MessagePack row serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
         msgpack_sbuffer_clear(&rs.sbuf);
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast MessagePack row serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast MessagePack row serialization failed with unknown exception")));
@@ -3689,12 +3825,18 @@ static bytea* try_serialize_msgpack_array_fast(Datum* elements, bool* nulls, int
         return msgpack_result_from_reusable_root(rs);
     } catch (const std::exception& ex) {
         msgpack_sbuffer_clear(&rs.sbuf);
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast MessagePack batch serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
         msgpack_sbuffer_clear(&rs.sbuf);
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast MessagePack batch serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast MessagePack batch serialization failed with unknown exception")));
@@ -4240,11 +4382,17 @@ static bytea* try_serialize_cbor_row_fast(HeapTupleHeader rec)
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast CBOR row serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast CBOR row serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast CBOR row serialization failed with unknown exception")));
@@ -4305,11 +4453,17 @@ static bytea* try_serialize_cbor_array_fast(Datum* elements, bool* nulls, int ni
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast CBOR batch serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast CBOR batch serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast CBOR batch serialization failed with unknown exception")));
@@ -4365,11 +4519,17 @@ static bytea* try_serialize_ion_row_fast(HeapTupleHeader rec)
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast Ion row serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast Ion row serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast Ion row serialization failed with unknown exception")));
@@ -4430,11 +4590,17 @@ static bytea* try_serialize_ion_array_fast(Datum* elements, bool* nulls, int nit
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast Ion batch serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast Ion batch serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast Ion batch serialization failed with unknown exception")));
@@ -4477,11 +4643,17 @@ static bytea* try_serialize_bson_row_fast(HeapTupleHeader rec)
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast BSON row serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast BSON row serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast BSON row serialization failed with unknown exception")));
@@ -4524,11 +4696,17 @@ static bytea* try_serialize_beve_row_fast(HeapTupleHeader rec)
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast BEVE row serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast BEVE row serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast BEVE row serialization failed with unknown exception")));
@@ -4589,11 +4767,17 @@ static bytea* try_serialize_beve_array_fast(Datum* elements, bool* nulls, int ni
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast BEVE batch serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast BEVE batch serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast BEVE batch serialization failed with unknown exception")));
@@ -4790,11 +4974,17 @@ static bytea* try_serialize_zera_row_fast(HeapTupleHeader rec)
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast ZERA row serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast ZERA row serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast ZERA row serialization failed with unknown exception")));
@@ -4855,11 +5045,17 @@ static bytea* try_serialize_zera_array_fast(Datum* elements, bool* nulls, int ni
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast ZERA batch serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast ZERA batch serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast ZERA batch serialization failed with unknown exception")));
@@ -4902,11 +5098,17 @@ static bytea* try_serialize_flex_row_fast(HeapTupleHeader rec)
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast Flex row serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast Flex row serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast Flex row serialization failed with unknown exception")));
@@ -4967,11 +5169,17 @@ static bytea* try_serialize_flex_array_fast(Datum* elements, bool* nulls, int ni
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("fast Flex batch serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("fast Flex batch serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("fast Flex batch serialization failed with unknown exception")));
@@ -5194,11 +5402,17 @@ static bytea* try_serialize_msgpack_columnar_fast(Datum* elements, bool* nulls, 
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("columnar MessagePack batch serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("columnar MessagePack batch serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("columnar MessagePack batch serialization failed with unknown exception")));
@@ -5221,11 +5435,17 @@ static bytea* try_serialize_zera_columnar_fast(Datum* elements, bool* nulls, int
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("columnar ZERA batch serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("columnar ZERA batch serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("columnar ZERA batch serialization failed with unknown exception")));
@@ -5253,11 +5473,17 @@ static bytea* try_serialize_columnar_generic_fast(
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("columnar %s batch serialization failed", format_name),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("columnar %s batch serialization failed", format_name),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("columnar %s batch serialization failed with unknown exception", format_name)));
@@ -5422,11 +5648,17 @@ static bytea* tuple_to_binary(HeapTupleHeader rec)
 
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("serialization failed with unknown exception")));
@@ -5448,11 +5680,17 @@ static bytea* tuple_to_binary_slow(HeapTupleHeader rec)
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("slow-path serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("slow-path serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("slow-path serialization failed with unknown exception")));
@@ -5472,11 +5710,17 @@ static bytea* dynamic_to_binary(const z::dyn::Value& v)
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("%s serialization failed", Protocol::Name),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("%s serialization failed", Protocol::Name),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("%s serialization failed with unknown exception", Protocol::Name)));
@@ -5630,11 +5874,17 @@ static bytea* array_to_binary(ArrayType* arr)
 
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("batch serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("batch serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("batch serialization failed with unknown exception")));
@@ -5706,11 +5956,17 @@ static bytea* array_to_binary_slow(ArrayType* arr)
         memcpy(VARDATA(result), data.data(), len);
         return result;
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("slow-path batch serialization failed"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("slow-path batch serialization failed"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("slow-path batch serialization failed with unknown exception")));
@@ -5819,11 +6075,17 @@ msgpack_to_jsonb(PG_FUNCTION_ARGS)
         PG_FREE_IF_COPY(input, 0);
         PG_RETURN_JSONB_P(result);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid MessagePack input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid MessagePack input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid MessagePack input"),
@@ -5879,11 +6141,17 @@ flexbuffers_to_jsonb(PG_FUNCTION_ARGS)
         PG_FREE_IF_COPY(input, 0);
         PG_RETURN_JSONB_P(result);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid FlexBuffer input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid FlexBuffer input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid FlexBuffer input"),
@@ -5950,11 +6218,17 @@ cbor_to_jsonb(PG_FUNCTION_ARGS)
         PG_FREE_IF_COPY(input, 0);
         PG_RETURN_JSONB_P(result);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid CBOR input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid CBOR input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid CBOR input"),
@@ -6048,11 +6322,17 @@ zera_to_jsonb(PG_FUNCTION_ARGS)
         PG_FREE_IF_COPY(input, 0);
         PG_RETURN_JSONB_P(result);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid ZERA input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid ZERA input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid ZERA input"),
@@ -6095,11 +6375,17 @@ ion_to_jsonb(PG_FUNCTION_ARGS)
         PG_FREE_IF_COPY(input, 0);
         PG_RETURN_JSONB_P(result);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid Ion input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid Ion input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid Ion input"),
@@ -6166,11 +6452,17 @@ bson_to_jsonb(PG_FUNCTION_ARGS)
         PG_FREE_IF_COPY(input, 0);
         PG_RETURN_JSONB_P(result);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid BSON input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid BSON input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid BSON input"),
@@ -6218,11 +6510,17 @@ beve_to_jsonb(PG_FUNCTION_ARGS)
         PG_FREE_IF_COPY(input, 0);
         PG_RETURN_JSONB_P(result);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid BEVE input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid BEVE input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid BEVE input"),
@@ -6357,9 +6655,9 @@ static Datum jsonb_value_to_scalar_datum(JsonbValue* jbv, Oid target_typid, int3
 }
 
 struct JsonbArrayBuild {
-    std::vector<Datum> values;
-    std::vector<uint8_t> nulls;
-    std::vector<int> dims;
+    pg_vector<Datum> values;
+    pg_vector<uint8_t> nulls;
+    pg_vector<int> dims;
 };
 
 /*
@@ -6422,14 +6720,16 @@ static HeapTuple populate_heaptuple_from_jsonb_container(
     const CachedSchema& schema = get_cached_schema(tupType, tupTypmod);
     const int natts = schema.tupdesc->natts;
 
-    std::unique_ptr<Datum[]> values(new Datum[natts]());
-    std::unique_ptr<bool[]> nulls(new bool[natts]);
+    // palloc'd, not new[]: the conversions below can raise PostgreSQL
+    // errors, whose longjmp would skip a unique_ptr's destructor.
+    pg_vector<Datum> values(natts);
+    bool* nulls = static_cast<bool*>(palloc(sizeof(bool) * natts));
 
     if (base_rec != nullptr) {
         HeapTupleData tuple;
         tuple.t_len = HeapTupleHeaderGetDatumLength(base_rec);
         tuple.t_data = base_rec;
-        heap_deform_tuple(&tuple, schema.tupdesc, values.get(), nulls.get());
+        heap_deform_tuple(&tuple, schema.tupdesc, values.data(), nulls);
     } else {
         for (int i = 0; i < natts; i++) {
             nulls[i] = true;
@@ -6473,13 +6773,14 @@ static HeapTuple populate_heaptuple_from_jsonb_container(
                 values[idx] = PointerGetDatum(construct_empty_array(col.array_element_typid));
             } else {
                 const int ndims = (int) build.dims.size();
-                std::vector<int> lbs(ndims, 1);
-                std::unique_ptr<bool[]> elem_nulls(new bool[build.nulls.size()]);
+                pg_vector<int> lbs(ndims, 1);
+                bool* elem_nulls = static_cast<bool*>(
+                    palloc_extended(sizeof(bool) * build.nulls.size(), MCXT_ALLOC_HUGE));
                 for (size_t i = 0; i < build.nulls.size(); i++) {
                     elem_nulls[i] = build.nulls[i] != 0;
                 }
                 values[idx] = PointerGetDatum(construct_md_array(
-                    build.values.data(), elem_nulls.get(), ndims, build.dims.data(), lbs.data(),
+                    build.values.data(), elem_nulls, ndims, build.dims.data(), lbs.data(),
                     col.array_element_typid, col.array_typlen, col.array_typbyval, col.array_typalign));
             }
             nulls[idx] = false;
@@ -6489,7 +6790,7 @@ static HeapTuple populate_heaptuple_from_jsonb_container(
         }
     }
 
-    return heap_form_tuple(schema.tupdesc, values.get(), nulls.get());
+    return heap_form_tuple(schema.tupdesc, values.data(), nulls);
 }
 
 static Datum populate_composite_from_jsonb_container(
@@ -6565,11 +6866,17 @@ msgpack_populate_record(PG_FUNCTION_ARGS)
         Jsonb* jb = msgpack_decode_to_jsonb(data);
         PG_RETURN_DATUM(populate_composite_from_jsonb_container(&jb->root, tupType, tupTypmod, base_rec));
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid MessagePack input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid MessagePack input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid MessagePack input"),
@@ -6604,11 +6911,17 @@ cbor_populate_record(PG_FUNCTION_ARGS)
         Jsonb* jb = cbor_decode_to_jsonb(data);
         PG_RETURN_DATUM(populate_composite_from_jsonb_container(&jb->root, tupType, tupTypmod, base_rec));
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid CBOR input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid CBOR input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid CBOR input"),
@@ -6643,11 +6956,17 @@ ion_populate_record(PG_FUNCTION_ARGS)
         Jsonb* jb = ion_decode_to_jsonb(data);
         PG_RETURN_DATUM(populate_composite_from_jsonb_container(&jb->root, tupType, tupTypmod, base_rec));
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid Ion input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid Ion input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid Ion input"),
@@ -6682,11 +7001,17 @@ bson_populate_record(PG_FUNCTION_ARGS)
         Jsonb* jb = bson_decode_to_jsonb(data);
         PG_RETURN_DATUM(populate_composite_from_jsonb_container(&jb->root, tupType, tupTypmod, base_rec));
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid BSON input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid BSON input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid BSON input"),
@@ -6721,11 +7046,17 @@ beve_populate_record(PG_FUNCTION_ARGS)
         Jsonb* jb = beve_decode_to_jsonb(data);
         PG_RETURN_DATUM(populate_composite_from_jsonb_container(&jb->root, tupType, tupTypmod, base_rec));
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid BEVE input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid BEVE input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid BEVE input"),
@@ -6760,11 +7091,17 @@ zera_populate_record(PG_FUNCTION_ARGS)
         Jsonb* jb = zera_decode_to_jsonb(data);
         PG_RETURN_DATUM(populate_composite_from_jsonb_container(&jb->root, tupType, tupTypmod, base_rec));
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid ZERA input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid ZERA input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid ZERA input"),
@@ -6798,11 +7135,17 @@ flexbuffers_populate_record(PG_FUNCTION_ARGS)
         Jsonb* jb = flex_decode_to_jsonb(bytes, length);
         PG_RETURN_DATUM(populate_composite_from_jsonb_container(&jb->root, tupType, tupTypmod, base_rec));
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid FlexBuffer input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid FlexBuffer input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid FlexBuffer input"),
@@ -6895,11 +7238,17 @@ msgpack_populate_recordset(PG_FUNCTION_ARGS)
         Jsonb* jb = msgpack_decode_to_jsonb(data);
         populate_recordset_from_jsonb_container(tupstore, tupType, tupTypmod, base_rec, &jb->root);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid MessagePack input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid MessagePack input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid MessagePack input"),
@@ -6936,11 +7285,17 @@ cbor_populate_recordset(PG_FUNCTION_ARGS)
         Jsonb* jb = cbor_decode_to_jsonb(data);
         populate_recordset_from_jsonb_container(tupstore, tupType, tupTypmod, base_rec, &jb->root);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid CBOR input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid CBOR input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid CBOR input"),
@@ -6981,11 +7336,17 @@ ion_populate_recordset(PG_FUNCTION_ARGS)
         Jsonb* jb = ion_decode_to_jsonb(data);
         populate_recordset_from_jsonb_container(tupstore, tupType, tupTypmod, base_rec, &jb->root);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid Ion input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid Ion input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid Ion input"),
@@ -7022,11 +7383,17 @@ beve_populate_recordset(PG_FUNCTION_ARGS)
         Jsonb* jb = beve_decode_to_jsonb(data);
         populate_recordset_from_jsonb_container(tupstore, tupType, tupTypmod, base_rec, &jb->root);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid BEVE input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid BEVE input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid BEVE input"),
@@ -7063,11 +7430,17 @@ zera_populate_recordset(PG_FUNCTION_ARGS)
         Jsonb* jb = zera_decode_to_jsonb(data);
         populate_recordset_from_jsonb_container(tupstore, tupType, tupTypmod, base_rec, &jb->root);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid ZERA input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid ZERA input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid ZERA input"),
@@ -7103,11 +7476,17 @@ flexbuffers_populate_recordset(PG_FUNCTION_ARGS)
         Jsonb* jb = flex_decode_to_jsonb(bytes, length);
         populate_recordset_from_jsonb_container(tupstore, tupType, tupTypmod, base_rec, &jb->root);
     } catch (const std::exception& ex) {
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                 errmsg("invalid FlexBuffer input"),
-                 errdetail("%s", ex.what())));
+        pgz_catch(ex.what());
     } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                     errmsg("invalid FlexBuffer input"),
+                     errdetail("%s", pgz_caught_what())));
+        }
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
                  errmsg("invalid FlexBuffer input"),
