@@ -1350,15 +1350,42 @@ static void reader_scalar_to_jsonb_value(JsonbValue& out, const V& value)
  * blob tag). pushJsonbValue's jbvString stores a {char*,int} pointer/length
  * pair, not a copy -- the actual byte copy happens later, inside
  * JsonbValueToJsonb -- so any derived string must stay alive until that
- * final call. std::deque specifically: unlike std::vector, appending to it
- * never relocates or invalidates already-constructed elements, so pointers
- * into earlier strings stay valid as more are appended.
+ * final call. PgBlobArena's copies are palloc'd and never move, so
+ * pointers into earlier strings stay valid as more are stored, and they are
+ * freed with the memory context even if the build ends in an error.
  */
+// A string kept alive for the whole jsonb build (see the arena note below).
+struct PgArenaString {
+    char* ptr;
+    size_t len;
+    char* data() const { return ptr; }
+    size_t size() const { return len; }
+    operator std::string_view() const { return {ptr, len}; }
+};
+
+// Owns the strings a decoder derives rather than views in the source bytes.
+// Their memory is palloc'd in the current memory context, not held by C++
+// objects: JsonbValueToJsonb() and pushJsonbValue() raise PostgreSQL errors
+// (e.g. a document over jsonb's 256 MB limit), and the longjmp would skip a
+// C++ container's destructor - a std::deque<std::string> arena leaked every
+// derived string on such an error (~300 MB per call for one large CBOR text
+// string). Copies are stable: storing more never moves earlier strings.
+class PgBlobArena {
+public:
+    PgArenaString store(std::string_view value)
+    {
+        char* copy = static_cast<char*>(palloc_extended(value.size() + 1, MCXT_ALLOC_HUGE));
+        memcpy(copy, value.data(), value.size());
+        copy[value.size()] = '\0';
+        return PgArenaString{copy, value.size()};
+    }
+};
+
 template<typename V>
     requires z::ValueView<V>
 static JsonbValue* reader_value_to_jsonb(
     JsonbParseState** pstate, JsonbIteratorToken scalar_token,
-    const V& value, std::deque<std::string>& blob_arena)
+    const V& value, PgBlobArena& blob_arena)
 {
     pgz_check_stack_depth();
     if (value.isBlob()) {
@@ -1372,7 +1399,7 @@ static JsonbValue* reader_value_to_jsonb(
 
         // Derived (base64-encoded), not source-backed -- must outlive this
         // whole tree build, not just this call. See the arena note above.
-        std::string& encoded = blob_arena.emplace_back(z::base64Encode(value.asBlob()));
+        PgArenaString encoded = blob_arena.store(z::base64Encode(value.asBlob()));
         JsonbValue enc;
         enc.type = jbvString;
         enc.val.string.val = encoded.data();
@@ -1432,7 +1459,7 @@ static Jsonb* reader_to_jsonb(const V& root)
         return JsonbValueToJsonb(&v);
     }
     JsonbParseState* pstate = nullptr;
-    std::deque<std::string> blob_arena;
+    PgBlobArena blob_arena;
     JsonbValue* result = reader_value_to_jsonb(&pstate, WJB_VALUE, root, blob_arena);
     return JsonbValueToJsonb(result);
 }
@@ -1503,7 +1530,7 @@ static void flex_scalar_to_jsonb_value(
 static JsonbValue* flex_value_to_jsonb(
     const ::flexbuffers::Reference& value,
     JsonbParseState** pstate, JsonbIteratorToken scalar_token,
-    std::deque<std::string>& blob_arena)
+    PgBlobArena& blob_arena)
 {
     pgz_check_stack_depth();
     JsonbValue* result = nullptr;
@@ -1541,7 +1568,7 @@ static JsonbValue* flex_value_to_jsonb(
         tag_v.val.string.len = 2;
         pushJsonbValue(pstate, WJB_ELEM, &tag_v);
 
-        std::string& encoded = blob_arena.emplace_back(z::base64Encode(bytes));
+        PgArenaString encoded = blob_arena.store(z::base64Encode(bytes));
         JsonbValue enc_v;
         enc_v.type = jbvString;
         enc_v.val.string.val = encoded.data();
@@ -1795,7 +1822,7 @@ static Numeric jsonb_numeric_from_cbor_negative(uint64_t head_value)
  */
 static size_t cbor_scalar_to_jsonb_value(
     std::span<const uint8_t> data, size_t pos, JsonbValue& out,
-    std::deque<std::string>& blob_arena)
+    PgBlobArena& blob_arena)
 {
     CborHead head = cbor_read_head(data, pos);
     if (head.major <= 1 && head.indefinite) {
@@ -1815,7 +1842,7 @@ static size_t cbor_scalar_to_jsonb_value(
         {
             std::string text_value;
             const size_t next = cbor_parse_text(data, pos, &text_value);
-            std::string& stored = blob_arena.emplace_back(std::move(text_value));
+            PgArenaString stored = blob_arena.store(text_value);
             std::string_view sv(stored);
             validate_jsonb_string(sv);
             out.type = jbvString;
@@ -1873,7 +1900,7 @@ static size_t cbor_scalar_to_jsonb_value(
 static size_t cbor_value_to_jsonb(
     std::span<const uint8_t> data, size_t pos,
     JsonbParseState** pstate, JsonbIteratorToken scalar_token,
-    std::deque<std::string>& blob_arena, JsonbValue** out_value)
+    PgBlobArena& blob_arena, JsonbValue** out_value)
 {
     pgz_check_stack_depth();
     CborHead head = cbor_read_head(data, pos);
@@ -1905,7 +1932,7 @@ static size_t cbor_value_to_jsonb(
             tag_v.val.string.len = 2;
             pushJsonbValue(pstate, WJB_ELEM, &tag_v);
 
-            std::string& encoded = blob_arena.emplace_back(z::base64Encode(bytes));
+            PgArenaString encoded = blob_arena.store(z::base64Encode(bytes));
             JsonbValue enc_v;
             enc_v.type = jbvString;
             enc_v.val.string.val = encoded.data();
@@ -1956,7 +1983,7 @@ static size_t cbor_value_to_jsonb(
             auto append_entry = [&]() {
                 std::string key;
                 cursor = cbor_parse_text(data, cursor, &key);
-                std::string& key_stored = blob_arena.emplace_back(std::move(key));
+                PgArenaString key_stored = blob_arena.store(key);
                 std::string_view key_view(key_stored);
                 if (!keys.insert(key_view).second) {
                     throw z::DeserializationError("duplicate CBOR map key");
@@ -2128,7 +2155,7 @@ static void zera_scalar_to_jsonb_value(
 static JsonbValue* zera_value_to_jsonb(
     ZeraDecodeContext& context, uint32_t ref_offset,
     JsonbParseState** pstate, JsonbIteratorToken scalar_token,
-    size_t depth, std::deque<std::string>& blob_arena)
+    size_t depth, PgBlobArena& blob_arena)
 {
     if (depth > 64) {
         throw z::DeserializationError("ZERA nesting depth exceeds 64");
@@ -2245,7 +2272,7 @@ static JsonbValue* zera_value_to_jsonb(
             tag_v.val.string.len = 2;
             pushJsonbValue(pstate, WJB_ELEM, &tag_v);
 
-            std::string& encoded = blob_arena.emplace_back(z::base64Encode(bytes));
+            PgArenaString encoded = blob_arena.store(z::base64Encode(bytes));
             JsonbValue enc_v;
             enc_v.type = jbvString;
             enc_v.val.string.val = encoded.data();
@@ -3675,21 +3702,48 @@ static inline void msgpack_write_record_map(
     writer.end_map();
 }
 
+// Allocates the bytea for a serialized result of `len` bytes. Called inside
+// the serializers' try blocks: a result over the 1 GB varlena limit throws,
+// so the C++ buffer holding it is freed by normal unwinding. palloc's own
+// error would longjmp past it and leak the whole buffer.
+static inline bytea* pgz_alloc_result_bytea(size_t len)
+{
+    if (len > MaxAllocSize - VARHDRSZ) {
+        throw std::length_error("serialized result is " + std::to_string(len) +
+                                " bytes, more than the 1 GB limit of a bytea");
+    }
+    return (bytea*) palloc(len + VARHDRSZ);
+}
+
 static inline z::MsgPackRootSerializer& msgpack_reusable_root()
 {
     static z::MsgPackRootSerializer rs;
     return rs;
 }
 
+// Empties the reused MessagePack buffer, and gives its memory back if one
+// call grew it past 1 MB: clearing alone keeps the capacity, so a single
+// 200 MB batch kept 200 MB resident for the rest of the session.
+static inline void msgpack_release_reusable_root(z::MsgPackRootSerializer& rs)
+{
+    constexpr size_t kKeepCapacity = 1024 * 1024;
+    if (rs.sbuf.alloc > kKeepCapacity) {
+        msgpack_sbuffer_destroy(&rs.sbuf);
+        msgpack_sbuffer_init(&rs.sbuf);
+    } else {
+        msgpack_sbuffer_clear(&rs.sbuf);
+    }
+}
+
 static inline bytea* msgpack_result_from_reusable_root(z::MsgPackRootSerializer& rs)
 {
     size_t len = rs.sbuf.size;
-    bytea* result = (bytea*) palloc(len + VARHDRSZ);
+    bytea* result = pgz_alloc_result_bytea(len);
     SET_VARSIZE(result, len + VARHDRSZ);
     if (len > 0) {
         memcpy(VARDATA(result), rs.sbuf.data, len);
     }
-    msgpack_sbuffer_clear(&rs.sbuf);
+    msgpack_release_reusable_root(rs);
     return result;
 }
 
@@ -3755,10 +3809,10 @@ static bytea* try_serialize_msgpack_row_fast(HeapTupleHeader rec)
 
         return msgpack_result_from_reusable_root(rs);
     } catch (const std::exception& ex) {
-        msgpack_sbuffer_clear(&rs.sbuf);
+        msgpack_release_reusable_root(rs);
         pgz_catch(ex.what());
     } catch (...) {
-        msgpack_sbuffer_clear(&rs.sbuf);
+        msgpack_release_reusable_root(rs);
         pgz_catch(nullptr);
     }
     if (pgz_caught()) {
@@ -3824,10 +3878,10 @@ static bytea* try_serialize_msgpack_array_fast(Datum* elements, bool* nulls, int
 
         return msgpack_result_from_reusable_root(rs);
     } catch (const std::exception& ex) {
-        msgpack_sbuffer_clear(&rs.sbuf);
+        msgpack_release_reusable_root(rs);
         pgz_catch(ex.what());
     } catch (...) {
-        msgpack_sbuffer_clear(&rs.sbuf);
+        msgpack_release_reusable_root(rs);
         pgz_catch(nullptr);
     }
     if (pgz_caught()) {
@@ -4377,7 +4431,7 @@ static bytea* try_serialize_cbor_row_fast(HeapTupleHeader rec)
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -4448,7 +4502,7 @@ static bytea* try_serialize_cbor_array_fast(Datum* elements, bool* nulls, int ni
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -4514,7 +4568,7 @@ static bytea* try_serialize_ion_row_fast(HeapTupleHeader rec)
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -4585,7 +4639,7 @@ static bytea* try_serialize_ion_array_fast(Datum* elements, bool* nulls, int nit
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -4638,7 +4692,7 @@ static bytea* try_serialize_bson_row_fast(HeapTupleHeader rec)
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -4691,7 +4745,7 @@ static bytea* try_serialize_beve_row_fast(HeapTupleHeader rec)
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -4762,7 +4816,7 @@ static bytea* try_serialize_beve_array_fast(Datum* elements, bool* nulls, int ni
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -4969,7 +5023,7 @@ static bytea* try_serialize_zera_row_fast(HeapTupleHeader rec)
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -5040,7 +5094,7 @@ static bytea* try_serialize_zera_array_fast(Datum* elements, bool* nulls, int ni
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -5093,7 +5147,7 @@ static bytea* try_serialize_flex_row_fast(HeapTupleHeader rec)
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -5164,7 +5218,7 @@ static bytea* try_serialize_flex_array_fast(Datum* elements, bool* nulls, int ni
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -5404,7 +5458,7 @@ static bytea* try_serialize_msgpack_columnar_fast(Datum* elements, bool* nulls, 
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -5437,7 +5491,7 @@ static bytea* try_serialize_zera_columnar_fast(Datum* elements, bool* nulls, int
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -5475,7 +5529,7 @@ static bytea* try_serialize_columnar_generic_fast(
         z::ZBuffer buffer = rs.finish();
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -5649,7 +5703,7 @@ static bytea* tuple_to_binary(HeapTupleHeader rec)
         // Allocate PostgreSQL bytea with actual size
         // (Estimation helps zerialize internally, allocation uses actual size)
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
 
@@ -5682,7 +5736,7 @@ static bytea* tuple_to_binary_slow(HeapTupleHeader rec)
         z::ZBuffer buffer = z::serialize<Protocol>(map);
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -5712,7 +5766,7 @@ static bytea* dynamic_to_binary(const z::dyn::Value& v)
         z::ZBuffer buffer = z::serialize<Protocol>(v);
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -5875,7 +5929,7 @@ static bytea* array_to_binary(ArrayType* arr)
 
         // Copy to PostgreSQL bytea
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
 
@@ -5958,7 +6012,7 @@ static bytea* array_to_binary_slow(ArrayType* arr)
         z::ZBuffer buffer = z::serialize<Protocol>(z::dyn::Value::array(std::move(result_array)));
         std::span<const uint8_t> data = buffer.buf();
         size_t len = data.size();
-        bytea* result = (bytea*) palloc(len + VARHDRSZ);
+        bytea* result = pgz_alloc_result_bytea(len);
         SET_VARSIZE(result, len + VARHDRSZ);
         memcpy(VARDATA(result), data.data(), len);
         return result;
@@ -6128,7 +6182,7 @@ static Jsonb* flex_decode_to_jsonb(const uint8_t* bytes, size_t length)
     }
 
     JsonbParseState* pstate = nullptr;
-    std::deque<std::string> blob_arena;
+    PgBlobArena blob_arena;
     JsonbValue* result = flex_value_to_jsonb(root, &pstate, WJB_VALUE, blob_arena);
     return JsonbValueToJsonb(result);
 }
@@ -6189,7 +6243,7 @@ static Jsonb* cbor_decode_to_jsonb(std::span<const uint8_t> data)
         throw z::DeserializationError("CBOR semantic tags are not supported");
     }
 
-    std::deque<std::string> blob_arena;
+    PgBlobArena blob_arena;
     if (head.major == 2 || head.major == 4 || head.major == 5) {
         JsonbParseState* pstate = nullptr;
         JsonbValue* result = nullptr;
@@ -6307,7 +6361,7 @@ static Jsonb* zera_decode_to_jsonb(std::span<const uint8_t> data)
     }
 
     JsonbParseState* pstate = nullptr;
-    std::deque<std::string> blob_arena;
+    PgBlobArena blob_arena;
     JsonbValue* result = zera_value_to_jsonb(
         context, header.root_ofs, &pstate, WJB_VALUE, 0, blob_arena);
     return JsonbValueToJsonb(result);
@@ -6624,26 +6678,26 @@ static Datum jsonb_value_to_scalar_datum(JsonbValue* jbv, Oid target_typid, int3
         return TimestampTzGetDatum(static_cast<TimestampTz>(raw));
     }
 
-    std::string text;
+    // palloc'd, not std::string: the type input function below raises an
+    // error on bad input, and its longjmp would skip a std::string's
+    // destructor (leaking the whole value on every failed call).
+    char* text = nullptr;
     switch (jbv->type) {
         case jbvString:
-            text.assign(jbv->val.string.val, jbv->val.string.len);
+            text = pnstrdup(jbv->val.string.val, jbv->val.string.len);
             break;
-        case jbvNumeric: {
-            char* out = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(jbv->val.numeric)));
-            text.assign(out);
-            pfree(out);
+        case jbvNumeric:
+            text = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(jbv->val.numeric)));
             break;
-        }
         case jbvBool:
-            text = jbv->val.boolean ? "true" : "false";
+            text = pstrdup(jbv->val.boolean ? "true" : "false");
             break;
         case jbvBinary: {
             JsonbTag tag;
             if (target_typid == NUMERICOID &&
                 jsonb_container_try_tag(jbv->val.binary.data, &tag) &&
                 tag.tag == "~n" && tag.encoding == "decimal") {
-                text.assign(tag.payload);
+                text = pnstrdup(tag.payload.data(), tag.payload.size());
                 break;
             }
             ereport(ERROR,
@@ -6658,7 +6712,7 @@ static Datum jsonb_value_to_scalar_datum(JsonbValue* jbv, Oid target_typid, int3
 
     Oid typinput, typioparam;
     getTypeInputInfo(target_typid, &typinput, &typioparam);
-    return OidInputFunctionCall(typinput, text.data(), typioparam, target_typmod);
+    return OidInputFunctionCall(typinput, text, typioparam, target_typmod);
 }
 
 struct JsonbArrayBuild {
