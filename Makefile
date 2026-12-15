@@ -53,7 +53,10 @@ override CFLAGS :=
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c -o $@ $<
 
-pg_zerialize.o pg_zerialize.bc: vendor/zerialize/include/zerialize/protocols/msgpack.hpp vendor/zerialize/include/zerialize/protocols/ion.hpp vendor/zerialize/include/zerialize/protocols/bson.hpp vendor/zerialize/include/zerialize/protocols/beve.hpp
+# Rebuild when any vendored header changes (a vendor bump otherwise leaves a
+# stale pg_zerialize.o that `make` considers up to date).
+VENDOR_HEADERS := $(shell find vendor -name '*.hpp' -o -name '*.h' -o -name '*.ipp')
+pg_zerialize.o pg_zerialize.bc: $(VENDOR_HEADERS)
 
 .PHONY: bench bench-quick bench-isolated bench-isolated-quick bench-numeric-float semantic-check
 

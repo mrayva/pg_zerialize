@@ -164,8 +164,8 @@ commit this vendor tree previously tracked):
   from the fork (2026-08-14). Wraps glaze's zero-copy `lazy_beve_document`/
   `lazy_beve_view` for the reader; the writer is zerialize's own hand-rolled
   code, no glaze dependency there. Requires `-std=c++23` (this extension's
-  `PG_CPPFLAGS` was bumped from `-std=c++20`) and glaze (v8.3.0 here; the
-  fork itself pins v9.1.0), vendored
+  `PG_CPPFLAGS` was bumped from `-std=c++20`) and glaze (v9.1.0, the same
+  version the fork pins), vendored
   under `vendor/glaze/` — see `vendor/glaze/UPSTREAM.md` for why that's
   vendored from source rather than via apt, and why only a pruned subset of
   glaze is included.

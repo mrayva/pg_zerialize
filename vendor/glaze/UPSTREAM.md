@@ -3,10 +3,20 @@
 The vendored source is synchronized with:
 
 - Repository: <https://github.com/stephenberry/glaze>
-- Tag: `v8.3.0`
+- Tag: `v9.1.0` (commit `43b175e`), the version vendor/zerialize's own build pins
 - License: MIT (`LICENSE` in this directory)
 
-Bumped from `v8.0.0` (found stale during a dependency-freshness audit). Recomputed the used-header
+Bumped from `v8.3.0` by the Updating steps below: the used-header set is now 65 files (one new,
+`glaze/simd/structural.hpp`; none dropped). v9.1.0's `chrono.hpp` was largely rewritten (UTC-clock
+support, seven `using namespace std::chrono` scopes instead of two), so the local patch was
+reapplied by compiling rather than by porting the old diff: the build again failed on exactly two
+bare `floor<days>(...)` calls (`write_iso_time_point`'s offset path and its `year_month_day`
+path), now qualified as below. The Makefile now makes `pg_zerialize.o` depend on every vendored
+header - without that, replacing the headers left a stale object that `make` considered up to
+date, which hid these errors at first. Verified: full REGRESS suite (30/30), the isolation test,
+`test_pg_zerialize.sql`, and an SQL-level BEVE fuzz pass.
+
+Earlier: bumped from `v8.0.0` (found stale during a dependency-freshness audit). Recomputed the used-header
 set per the Updating steps below rather than diffing the old one: it changed release to release
 as warned - `glaze/tuplet/tuple.hpp` was replaced by `glaze/core/tuple.hpp`, and a new
 `glaze/util/attributes.hpp` dependency appeared (63 -> 64 files). Re-verified the local patch
@@ -46,10 +56,9 @@ vendored tree wholesale."
   type, injected by the using-directive) visible, unqualified `days`
   resolves to PostgreSQL's array instead of the duration type, and
   `floor<days>` fails to parse as a template-id at all -- not just picks
-  the wrong overload. Fixed by fully qualifying both call sites:
-  `std::chrono::floor<std::chrono::days>(value)` and
-  `std::chrono::floor<Duration>(...)` (already qualified on `floor`, kept
-  as-is -- `Duration` is a local alias, not at risk). Confirmed via a
+  the wrong overload. Fixed by fully qualifying both call sites as
+  `std::chrono::floor<std::chrono::days>(...)` (in v9.1.0: the
+  `const auto dp = ...` line and the `const year_month_day ymd{...}` line). Confirmed via a
   repo-wide grep that no other vendored file references `days` or
   PostgreSQL's other datetime.h globals (`months`) unqualified. When
   updating glaze, recheck this: grep the newly-vendored files for bare
