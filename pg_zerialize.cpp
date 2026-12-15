@@ -5354,21 +5354,28 @@ static const CachedSchema* columnar_batch_schema(Datum* elements, bool* nulls, i
 {
     const CachedSchema* schema = nullptr;
     Oid schema_type = InvalidOid;
+    int32 schema_typmod = -1;
     for (int i = 0; i < nitems; i++) {
         if (nulls[i]) {
             continue;
         }
         HeapTupleHeader rec = DatumGetHeapTupleHeader(elements[i]);
         Oid tupType = HeapTupleHeaderGetTypeId(rec);
+        // The typmod matters as much as the OID: every anonymous record
+        // shares RECORDOID and is told apart only by its typmod, and
+        // ARRAY[ROW(1, 'a'::text), ROW(2, 3)] is a valid record[]. Each row
+        // is deformed with the first row's tuple descriptor, so a row of a
+        // different shape would be read with the wrong column types.
+        int32 tupTypmod = HeapTupleHeaderGetTypMod(rec);
         if (!schema) {
-            int32 tupTypmod = HeapTupleHeaderGetTypMod(rec);
             schema = &get_cached_schema(tupType, tupTypmod);
             schema_type = tupType;
-        } else if (tupType != schema_type) {
+            schema_typmod = tupTypmod;
+        } else if (tupType != schema_type || tupTypmod != schema_typmod) {
             ereport(ERROR,
                     (errcode(ERRCODE_DATATYPE_MISMATCH),
                      errmsg("columnar batch serialization requires all rows to share the same composite type"),
-                     errdetail("Row %d has a different type OID than earlier rows.", i)));
+                     errdetail("Row %d has a different row type than earlier rows.", i + 1)));
         }
     }
     if (!schema) {

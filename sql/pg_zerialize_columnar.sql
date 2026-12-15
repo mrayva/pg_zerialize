@@ -91,6 +91,15 @@ SELECT bson_to_jsonb(rows_to_bson_columnar(ARRAY[]::pgz_col_row[])) = '{}'::json
 
 SELECT rows_to_msgpack_columnar(ARRAY[NULL::pgz_col_row, NULL::pgz_col_row]);
 
+-- Anonymous records of different shapes share the type OID RECORD and
+-- differ only in typmod. They used to be encoded with the first row's
+-- layout (an int read as text, text read as an int); now rejected.
+
+SELECT rows_to_msgpack_columnar(ARRAY[ROW(1, 'abc'::text), ROW(2, 3)]);
+SELECT rows_to_zera_columnar(ARRAY[ROW(1, 3), ROW(2, 'abcdefgh'::text)]);
+SELECT msgpack_to_jsonb(rows_to_msgpack_columnar(ARRAY[ROW(1, 'a'::text), ROW(2, 'b'::text)]))
+    AS same_shape_records_still_work;
+
 -- Nested composite column -> rejected (out of scope for the fast columnar path).
 
 SELECT rows_to_msgpack_columnar(ARRAY[
