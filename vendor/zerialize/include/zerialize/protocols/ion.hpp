@@ -107,6 +107,7 @@ inline std::pair<std::uint64_t, std::size_t> read_varuint(std::span<const std::u
         ensure(p < b.size(), "Ion: truncated VarUInt");
         ensure(count < 10, "Ion: VarUInt too long"); // 10*7=70 bits comfortably covers 64
         std::uint8_t byte = b[p++];
+        ensure((v >> 57) == 0, "Ion: VarUInt exceeds 64 bits");
         v = (v << 7) | std::uint64_t(byte & 0x7F);
         ++count;
         if (byte & 0x80) break;
@@ -170,7 +171,7 @@ inline Header read_header(std::span<const std::uint8_t> b, std::size_t p) {
     } else {
         len = low;
     }
-    ensure(q + len <= b.size(), "Ion: truncated value content");
+    ensure(q <= b.size() && len <= b.size() - q, "Ion: truncated value content");
     h.content_off = q;
     h.content_len = len;
     return h;
@@ -194,10 +195,28 @@ inline std::size_t unwrap(std::span<const std::uint8_t> b, std::size_t p) {
     ensure(p < b.size(), "Ion: truncated value");
     if ((b[p] >> 4) != kTypeAnnotation) return p;
     Header h = read_header(b, p);
-    auto [alen, after_alen] = read_varuint(b, h.content_off);
+    const std::size_t wrapper_end = h.content_off + h.content_len;
+    auto [alen, after_alen] = read_varuint(b.first(wrapper_end), h.content_off);
+    ensure(alen <= wrapper_end - after_alen, "Ion: truncated annotations");
     std::size_t wrapped = after_alen + std::size_t(alen);
-    ensure(wrapped < h.content_off + h.content_len, "Ion: empty annotation wrapper");
+    ensure(wrapped < wrapper_end, "Ion: empty annotation wrapper");
+    Header wh = read_header(b.first(wrapper_end), wrapped);   // must end inside the wrapper
+    (void)wh;
     return wrapped;
+}
+
+// Position just past the container entry at q: for a struct field (`field`
+// true) the field-name SID VarUInt plus the value, otherwise just the value.
+// Parsed against b.first(end), so an entry whose declared length runs past
+// its container's end is rejected; walks over [content_off, end) therefore
+// always land exactly on `end` and terminate.
+inline std::size_t next_entry(std::span<const std::uint8_t> b, std::size_t q, std::size_t end, bool field) {
+    ensure(q < end, "Ion: container entry past the end of its container");
+    auto inner = b.first(end);
+    std::size_t vpos = q;
+    if (field) vpos = read_varuint(inner, q).second;
+    Header vh = read_header(inner, vpos);
+    return vh.content_off + vh.content_len;
 }
 
 } // namespace ionb
@@ -301,8 +320,11 @@ private:
     static AnnotationInfo parse_annotations(std::span<const std::uint8_t> b, std::size_t pos) {
         ionb::Header h = ionb::read_header(b, pos);
         auto [alen, p] = ionb::read_varuint(b, h.content_off);
+        ensure(p <= h.content_off + h.content_len && alen <= h.content_off + h.content_len - p,
+               "Ion: truncated annotations");
         std::size_t annot_end = p + std::size_t(alen);
-        ensure(annot_end <= h.content_off + h.content_len, "Ion: truncated annotations");
+        // The wrapped value must follow the annotations inside the wrapper.
+        ensure(annot_end < h.content_off + h.content_len, "Ion: empty annotation wrapper");
         bool has_symtab = false;
         while (p < annot_end) {
             auto [sid, p2] = ionb::read_varuint(b, p);
@@ -483,17 +505,13 @@ public:
             iterator() = default;
 
             reference operator*() const {
-                auto [sid, vpos] = ionb::read_varuint(ctx->buf, q);
+                ensure(q < end, "Ion: struct iterator past the end");
+                auto [sid, vpos] = ionb::read_varuint(ctx->buf.first(end), q);
                 (void)vpos;
                 return resolve_symbol(*ctx, std::uint32_t(sid));
             }
             iterator& operator++() {
-                if (q < end) {
-                    auto [sid, vpos] = ionb::read_varuint(ctx->buf, q);
-                    (void)sid;
-                    ionb::Header vh = ionb::read_header(ctx->buf, vpos);
-                    q = vh.content_off + vh.content_len;
-                }
+                if (q < end) q = ionb::next_entry(ctx->buf, q, end, true);
                 return *this;
             }
             iterator operator++(int) { auto tmp = *this; ++(*this); return tmp; }
@@ -524,10 +542,10 @@ public:
         if (h.is_null || h.type != ionb::kTypeStruct) return false;
         std::size_t q = h.content_off, end = h.content_off + h.content_len;
         while (q < end) {
-            auto [sid, vpos] = ionb::read_varuint(buf(), q);
+            auto [sid, vpos] = ionb::read_varuint(buf().first(end), q);
+            (void)vpos;
             if (resolve_symbol(std::uint32_t(sid)) == key) return true;
-            ionb::Header vh = ionb::read_header(buf(), vpos);
-            q = vh.content_off + vh.content_len;
+            q = ionb::next_entry(buf(), q, end, true);
         }
         return false;
     }
@@ -537,10 +555,10 @@ public:
         ensure(!h.is_null && h.type == ionb::kTypeStruct, "Ion: value is not a struct");
         std::size_t q = h.content_off, end = h.content_off + h.content_len;
         while (q < end) {
-            auto [sid, vpos] = ionb::read_varuint(buf(), q);
-            ionb::Header vh = ionb::read_header(buf(), vpos);
+            auto [sid, vpos] = ionb::read_varuint(buf().first(end), q);
+            const std::size_t next = ionb::next_entry(buf(), q, end, true);
             if (resolve_symbol(std::uint32_t(sid)) == key) return IonDeserializer(ctx_, vpos);
-            q = vh.content_off + vh.content_len;
+            q = next;
         }
         throw DeserializationError("Ion: key not found: " + std::string(key));
     }
@@ -550,7 +568,7 @@ public:
         auto h = header();
         ensure(!h.is_null && (h.type == ionb::kTypeList || h.type == ionb::kTypeSexp), "Ion: value is not an array");
         std::size_t q = h.content_off, end = h.content_off + h.content_len, n = 0;
-        while (q < end) { ionb::Header eh = ionb::read_header(buf(), q); q = eh.content_off + eh.content_len; ++n; }
+        while (q < end) { q = ionb::next_entry(buf(), q, end, false); ++n; }
         return n;
     }
 
@@ -559,9 +577,9 @@ public:
         ensure(!h.is_null && (h.type == ionb::kTypeList || h.type == ionb::kTypeSexp), "Ion: value is not an array");
         std::size_t q = h.content_off, end = h.content_off + h.content_len, i = 0;
         while (q < end) {
-            ionb::Header eh = ionb::read_header(buf(), q);
+            const std::size_t next = ionb::next_entry(buf(), q, end, false);
             if (i == idx) return IonDeserializer(ctx_, q);
-            q = eh.content_off + eh.content_len;
+            q = next;
             ++i;
         }
         throw DeserializationError("Ion: array index out of range");
@@ -631,16 +649,12 @@ struct IonDeserializer::EntriesView {
         iterator() = default;
 
         reference operator*() const {
-            auto [sid, vpos] = ionb::read_varuint(ctx->buf, q);
+            ensure(q < end, "Ion: struct iterator past the end");
+            auto [sid, vpos] = ionb::read_varuint(ctx->buf.first(end), q);
             return Entry{ IonDeserializer::resolve_symbol(*ctx, std::uint32_t(sid)), IonDeserializer(ctx, vpos) };
         }
         iterator& operator++() {
-            if (q < end) {
-                auto [sid, vpos] = ionb::read_varuint(ctx->buf, q);
-                (void)sid;
-                ionb::Header vh = ionb::read_header(ctx->buf, vpos);
-                q = vh.content_off + vh.content_len;
-            }
+            if (q < end) q = ionb::next_entry(ctx->buf, q, end, true);
             return *this;
         }
         iterator operator++(int) { auto tmp = *this; ++(*this); return tmp; }
@@ -673,12 +687,12 @@ struct IonDeserializer::ElementsView {
 
         iterator() = default;
 
-        reference operator*() const { return IonDeserializer(ctx, q); }
+        reference operator*() const {
+            ensure(q < end, "Ion: list iterator past the end");
+            return IonDeserializer(ctx, q);
+        }
         iterator& operator++() {
-            if (q < end) {
-                ionb::Header eh = ionb::read_header(ctx->buf, q);
-                q = eh.content_off + eh.content_len;
-            }
+            if (q < end) q = ionb::next_entry(ctx->buf, q, end, false);
             return *this;
         }
         iterator operator++(int) { auto tmp = *this; ++(*this); return tmp; }

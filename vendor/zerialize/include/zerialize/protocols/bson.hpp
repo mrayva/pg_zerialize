@@ -95,7 +95,7 @@ struct Serializer {
     void binary(std::span<const std::byte> b) {
         guarded([&]{
             const uint8_t* p = reinterpret_cast<const uint8_t*>(b.data());
-            std::vector<uint8_t> tmp(p, p + b.size());
+            jsoncons::byte_string_view tmp(p, b.size());
             // Explicit raw_tag=0x00 ("generic binary" subtype, the BSON
             // spec's conventional choice) -- the tag-less overload defaults
             // to 0x80 ("user-defined"), which round-trips fine through our
@@ -232,7 +232,18 @@ class BsonDeserializer {
     struct ContainerSpan { std::size_t first; std::size_t term; };
     static ContainerSpan container_span(std::span<const uint8_t> b, std::size_t v) {
         std::size_t end = value_end(b, v, jsoncons::bson::bson_type::document_type); // same layout as array_type
+        ensure(b[end - 1] == 0x00, "BSON: document/array missing its 0x00 terminator");
         return { v + 4, end - 1 };
+    }
+
+    // Reads the element at q, which must lie entirely inside the container:
+    // parsing against b.first(term) rather than the whole buffer means an
+    // element whose declared length runs past its document's terminator is
+    // rejected, instead of being read out of the parent's (or a sibling's)
+    // bytes. Every walk over [first, term) goes through this.
+    static Elem read_elem_in(std::span<const uint8_t> b, std::size_t q, std::size_t term) {
+        ensure(q < term, "BSON: element past the end of its document");
+        return read_elem(b.first(term), q);
     }
 
     std::int64_t rawInt64() const {
@@ -342,6 +353,7 @@ public:
         struct iterator {
             std::span<const uint8_t> buf{};
             std::size_t q = 0;
+            std::size_t term = 0;
 
             using iterator_category = std::forward_iterator_tag;
             using iterator_concept  = std::forward_iterator_tag;
@@ -351,17 +363,17 @@ public:
 
             iterator() = default;
 
-            reference operator*() const { return read_elem(buf, q).name; }
+            reference operator*() const { return read_elem_in(buf, q, term).name; }
             iterator& operator++() {
-                if (q < buf.size() && buf[q] != 0x00) q = read_elem(buf, q).end_off;
+                if (q < term) q = read_elem_in(buf, q, term).end_off;
                 return *this;
             }
             iterator operator++(int) { auto tmp = *this; ++(*this); return tmp; }
             friend bool operator==(const iterator& a, const iterator& b) { return a.q == b.q && a.buf.data() == b.buf.data(); }
         };
 
-        iterator begin() const { auto cs = container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.first; return it; }
-        iterator end()   const { auto cs = container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.term;  return it; }
+        iterator begin() const { auto cs = container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.first; it.term = cs.term; return it; }
+        iterator end()   const { auto cs = container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.term;  it.term = cs.term; return it; }
     };
 
     KeysView mapKeys() const {
@@ -382,7 +394,7 @@ public:
         if (!isMap()) return false;
         auto cs = container_span(buf_, pos_);
         for (std::size_t q = cs.first; q < cs.term; ) {
-            auto e = read_elem(buf_, q);
+            auto e = read_elem_in(buf_, q, cs.term);
             if (e.name == key) return true;
             q = e.end_off;
         }
@@ -393,7 +405,7 @@ public:
         ensure(isMap(), "BSON: value is not a document");
         auto cs = container_span(buf_, pos_);
         for (std::size_t q = cs.first; q < cs.term; ) {
-            auto e = read_elem(buf_, q);
+            auto e = read_elem_in(buf_, q, cs.term);
             if (e.name == key) return BsonDeserializer(buf_, e.value_off, e.type);
             q = e.end_off;
         }
@@ -405,7 +417,7 @@ public:
         ensure(isArray(), "BSON: value is not an array");
         auto cs = container_span(buf_, pos_);
         std::size_t n = 0;
-        for (std::size_t q = cs.first; q < cs.term; ++n) q = read_elem(buf_, q).end_off;
+        for (std::size_t q = cs.first; q < cs.term; ++n) q = read_elem_in(buf_, q, cs.term).end_off;
         return n;
     }
 
@@ -414,7 +426,7 @@ public:
         auto cs = container_span(buf_, pos_);
         std::size_t i = 0;
         for (std::size_t q = cs.first; q < cs.term; ++i) {
-            auto e = read_elem(buf_, q);
+            auto e = read_elem_in(buf_, q, cs.term);
             if (i == idx) return BsonDeserializer(buf_, e.value_off, e.type);
             q = e.end_off;
         }
@@ -478,6 +490,7 @@ struct BsonDeserializer::EntriesView {
     struct iterator {
         std::span<const uint8_t> buf{};
         std::size_t q = 0;
+        std::size_t term = 0;
 
         using iterator_category = std::forward_iterator_tag;
         using iterator_concept  = std::forward_iterator_tag;
@@ -488,19 +501,19 @@ struct BsonDeserializer::EntriesView {
         iterator() = default;
 
         reference operator*() const {
-            auto e = BsonDeserializer::read_elem(buf, q);
+            auto e = BsonDeserializer::read_elem_in(buf, q, term);
             return Entry{ e.name, BsonDeserializer(buf, e.value_off, e.type) };
         }
         iterator& operator++() {
-            if (q < buf.size() && buf[q] != 0x00) q = BsonDeserializer::read_elem(buf, q).end_off;
+            if (q < term) q = BsonDeserializer::read_elem_in(buf, q, term).end_off;
             return *this;
         }
         iterator operator++(int) { auto tmp = *this; ++(*this); return tmp; }
         friend bool operator==(const iterator& a, const iterator& b) { return a.q == b.q && a.buf.data() == b.buf.data(); }
     };
 
-    iterator begin() const { auto cs = BsonDeserializer::container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.first; return it; }
-    iterator end()   const { auto cs = BsonDeserializer::container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.term;  return it; }
+    iterator begin() const { auto cs = BsonDeserializer::container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.first; it.term = cs.term; return it; }
+    iterator end()   const { auto cs = BsonDeserializer::container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.term;  it.term = cs.term; return it; }
 };
 
 inline BsonDeserializer::EntriesView BsonDeserializer::mapEntries() const {
@@ -515,6 +528,7 @@ struct BsonDeserializer::ElementsView {
     struct iterator {
         std::span<const uint8_t> buf{};
         std::size_t q = 0;
+        std::size_t term = 0;
 
         using iterator_category = std::forward_iterator_tag;
         using iterator_concept  = std::forward_iterator_tag;
@@ -525,19 +539,19 @@ struct BsonDeserializer::ElementsView {
         iterator() = default;
 
         reference operator*() const {
-            auto e = BsonDeserializer::read_elem(buf, q);
+            auto e = BsonDeserializer::read_elem_in(buf, q, term);
             return BsonDeserializer(buf, e.value_off, e.type);
         }
         iterator& operator++() {
-            if (q < buf.size() && buf[q] != 0x00) q = BsonDeserializer::read_elem(buf, q).end_off;
+            if (q < term) q = BsonDeserializer::read_elem_in(buf, q, term).end_off;
             return *this;
         }
         iterator operator++(int) { auto tmp = *this; ++(*this); return tmp; }
         friend bool operator==(const iterator& a, const iterator& b) { return a.q == b.q && a.buf.data() == b.buf.data(); }
     };
 
-    iterator begin() const { auto cs = BsonDeserializer::container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.first; return it; }
-    iterator end()   const { auto cs = BsonDeserializer::container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.term;  return it; }
+    iterator begin() const { auto cs = BsonDeserializer::container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.first; it.term = cs.term; return it; }
+    iterator end()   const { auto cs = BsonDeserializer::container_span(buf, value_off); iterator it; it.buf = buf; it.q = cs.term;  it.term = cs.term; return it; }
 };
 
 inline BsonDeserializer::ElementsView BsonDeserializer::elements() const {

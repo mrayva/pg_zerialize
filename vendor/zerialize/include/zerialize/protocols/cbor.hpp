@@ -17,6 +17,7 @@
 
 #include <zerialize/zbuffer.hpp>
 #include <zerialize/errors.hpp>
+#include <zerialize/limits.hpp>
 
 namespace zerialize {
 namespace cborjc {
@@ -145,23 +146,31 @@ class CborDeserializer {
         bool indefinite;
     };
 
-    Head read_head(std::size_t p) const {
-        ensure(p < buf_.size(), "CBOR: truncated");
-        uint8_t b = buf_[p];
-        Head h{}; h.major = b >> 5; h.addl = b & 0x1F; h.indefinite = false; h.hlen = 1; h.val = 0;
+    // True when n more bytes exist at offset q. Written so that neither
+    // q + n nor the comparison can wrap, whatever 64-bit n the input claims.
+    static bool avail(std::span<const uint8_t> b, std::size_t q, uint64_t n) {
+        return q <= b.size() && n <= uint64_t(b.size() - q);
+    }
+
+    static Head read_head(std::span<const uint8_t> b, std::size_t p) {
+        ensure(p < b.size(), "CBOR: truncated");
+        uint8_t byte = b[p];
+        Head h{}; h.major = byte >> 5; h.addl = byte & 0x1F; h.indefinite = false; h.hlen = 1; h.val = 0;
         if (h.major == 7) {
             // simple/float encoding: header is 1 byte for floats; body size depends on addl.
             // The payload bytes must be validated here (not just at read time in asDouble/
             // asFloat), otherwise a truncated float marker with no payload lets those
-            // accessors read past the end of buf_.
-            if (h.addl == 25) { ensure(p+3 <= buf_.size(), "CBOR: truncated f16"); h.val = 2; }           // half (2 bytes)
-            else if (h.addl == 26) { ensure(p+5 <= buf_.size(), "CBOR: truncated f32"); h.val = 4; }      // float32
-            else if (h.addl == 27) { ensure(p+9 <= buf_.size(), "CBOR: truncated f64"); h.val = 8; }      // float64
+            // accessors read past the end of the buffer.
+            if (h.addl == 25) { ensure(avail(b, p, 3), "CBOR: truncated f16"); h.val = 2; }       // half (2 bytes)
+            else if (h.addl == 26) { ensure(avail(b, p, 5), "CBOR: truncated f32"); h.val = 4; }  // float32
+            else if (h.addl == 27) { ensure(avail(b, p, 9), "CBOR: truncated f64"); h.val = 8; }  // float64
             else if (h.addl == 24) {                   // simple value (next 1 byte)
-                ensure(p+2 <= buf_.size(), "CBOR: truncated simple(24)");
+                ensure(avail(b, p, 2), "CBOR: truncated simple(24)");
                 h.hlen = 2; h.val = 0;
             } else if (h.addl == 31) {
-                h.indefinite = true;
+                h.indefinite = true;                   // "break" (or a stray one)
+            } else if (h.addl >= 28) {
+                throw DeserializationError("CBOR: reserved additional info");
             } else {
                 // null/true/false/simple (no body)
                 h.val = 0;
@@ -169,17 +178,23 @@ class CborDeserializer {
             return h;
         }
         if (h.addl < 24) { h.val = h.addl; }
-        else if (h.addl == 24) { ensure(p+2 <= buf_.size(), "CBOR: truncated u8"); h.val = buf_[p+1]; h.hlen = 2; }
-        else if (h.addl == 25) { ensure(p+3 <= buf_.size(), "CBOR: truncated u16"); h.val = get_be(&buf_[p+1],2); h.hlen = 3; }
-        else if (h.addl == 26) { ensure(p+5 <= buf_.size(), "CBOR: truncated u32"); h.val = get_be(&buf_[p+1],4); h.hlen = 5; }
-        else if (h.addl == 27) { ensure(p+9 <= buf_.size(), "CBOR: truncated u64"); h.val = get_be(&buf_[p+1],8); h.hlen = 9; }
-        else if (h.addl == 31) { h.indefinite = true; }
+        else if (h.addl == 24) { ensure(avail(b, p, 2), "CBOR: truncated u8"); h.val = b[p+1]; h.hlen = 2; }
+        else if (h.addl == 25) { ensure(avail(b, p, 3), "CBOR: truncated u16"); h.val = get_be(&b[p+1],2); h.hlen = 3; }
+        else if (h.addl == 26) { ensure(avail(b, p, 5), "CBOR: truncated u32"); h.val = get_be(&b[p+1],4); h.hlen = 5; }
+        else if (h.addl == 27) { ensure(avail(b, p, 9), "CBOR: truncated u64"); h.val = get_be(&b[p+1],8); h.hlen = 9; }
+        else if (h.addl == 31) {
+            // Indefinite length exists only for strings, arrays and maps.
+            ensure(h.major >= 2 && h.major <= 5, "CBOR: indefinite length on a non-container");
+            h.indefinite = true;
+        }
         else { throw DeserializationError("CBOR: reserved additional info"); }
         return h;
     }
 
-    std::size_t skip(std::size_t p) const {
-        auto h = read_head(p);
+    // Offset one past the value starting at p. `depth` is that value's
+    // nesting level; containers and tags past kMaxDepth throw.
+    static std::size_t skip(std::span<const uint8_t> b, std::size_t p, std::size_t depth = 0) {
+        auto h = read_head(b, p);
         std::size_t q = p + h.hlen;
         switch (h.major) {
             case 0: // uint
@@ -188,56 +203,92 @@ class CborDeserializer {
             case 2: // bstr
             case 3: // tstr
                 if (!h.indefinite) {
-                    ensure(q + h.val <= buf_.size(), "CBOR: truncated string");
+                    ensure(avail(b, q, h.val), "CBOR: truncated string");
                     return q + static_cast<std::size_t>(h.val);
-                } else {
-                    // chunks terminated by 0xFF
-                    for (;;) {
-                        ensure(q < buf_.size(), "CBOR: truncated indef str");
-                        if (buf_[q] == 0xFF) return q + 1;
-                        auto ch = read_head(q);
-                        ensure(ch.major == h.major, "CBOR: wrong chunk type");
-                        ensure(!ch.indefinite, "CBOR: nested indef chunks not allowed");
-                        q += ch.hlen + static_cast<std::size_t>(ch.val);
-                    }
+                }
+                // definite-length chunks of the same major type, terminated by 0xFF
+                for (;;) {
+                    ensure(q < b.size(), "CBOR: truncated indef str");
+                    if (b[q] == 0xFF) return q + 1;
+                    auto ch = read_head(b, q);
+                    ensure(ch.major == h.major, "CBOR: wrong chunk type");
+                    ensure(!ch.indefinite, "CBOR: nested indef chunks not allowed");
+                    q += ch.hlen;
+                    ensure(avail(b, q, ch.val), "CBOR: truncated string chunk");
+                    q += static_cast<std::size_t>(ch.val);
                 }
             case 4: // array
+            case 5: { // map
+                check_depth(depth);
+                const int per_entry = (h.major == 5) ? 2 : 1;
                 if (!h.indefinite) {
-                    for (uint64_t i = 0; i < h.val; ++i) q = skip(q);
+                    for (uint64_t i = 0; i < h.val; ++i)
+                        for (int k = 0; k < per_entry; ++k) q = skip(b, q, depth + 1);
                     return q;
-                } else {
-                    for (;;) {
-                        ensure(q < buf_.size(), "CBOR: truncated indef array");
-                        if (buf_[q] == 0xFF) return q + 1;
-                        q = skip(q);
-                    }
                 }
-            case 5: // map
-                if (!h.indefinite) {
-                    for (uint64_t i = 0; i < h.val; ++i) { q = skip(q); q = skip(q); }
-                    return q;
-                } else {
-                    for (;;) {
-                        ensure(q < buf_.size(), "CBOR: truncated indef map");
-                        if (buf_[q] == 0xFF) return q + 1;
-                        q = skip(q); // key
-                        q = skip(q); // value
-                    }
+                for (;;) {
+                    ensure(q < b.size(), "CBOR: truncated indef container");
+                    if (b[q] == 0xFF) return q + 1;
+                    for (int k = 0; k < per_entry; ++k) q = skip(b, q, depth + 1);
                 }
-            case 6: // tag
-                // skip tag then the tagged value
-                return skip(q);
+            }
+            case 6: // tag: skip the tagged value (tags can chain, so they count as depth)
+                check_depth(depth);
+                return skip(b, q, depth + 1);
             case 7: // floats/simple
-                if (h.addl == 25) { ensure(q+2 <= buf_.size(), "CBOR: truncated f16"); return q+2; }
-                if (h.addl == 26) { ensure(q+4 <= buf_.size(), "CBOR: truncated f32"); return q+4; }
-                if (h.addl == 27) { ensure(q+8 <= buf_.size(), "CBOR: truncated f64"); return q+8; }
-                if (h.addl == 24) { ensure(q+1 <= buf_.size(), "CBOR: truncated simple(24)"); return q+1; }
-                // simple/bool/null (no body): header only
-                return q;
+                ensure(!h.indefinite, "CBOR: unexpected break");
+                return q + static_cast<std::size_t>(h.val);   // read_head validated the payload
             default:
                 throw DeserializationError("CBOR: unknown major");
         }
     }
+
+    Head read_head(std::size_t p) const { return read_head(buf_, p); }
+    std::size_t skip(std::size_t p) const { return skip(buf_, p); }
+
+    // Shared by KeysView/EntriesView/ElementsView: walks the entries of the
+    // array or map whose header is at `start`. For an indefinite-length
+    // container the cursor steps over the terminating 0xFF as soon as it
+    // reaches it, so "done" is a state of its own and the walk always ends
+    // (a cursor left on the break byte never compared equal to end()).
+    struct Cursor {
+        std::span<const uint8_t> buf{};
+        std::size_t q = 0;          // next entry (meaningless once done)
+        uint64_t remaining = 0;     // definite: entries left
+        bool indefinite = false;
+        bool done = true;
+
+        static Cursor at(std::span<const uint8_t> b, std::size_t start) {
+            auto h = read_head(b, start);
+            Cursor c;
+            c.buf = b;
+            c.q = start + h.hlen;
+            c.indefinite = h.indefinite;
+            c.remaining = h.indefinite ? 0 : h.val;
+            c.done = false;
+            c.settle();
+            return c;
+        }
+        void settle() {
+            if (indefinite) {
+                ensure(q < buf.size(), "CBOR: truncated indef container");
+                if (buf[q] == 0xFF) done = true;
+            } else if (remaining == 0) {
+                done = true;
+            }
+        }
+        // per_entry: 1 for array elements, 2 for map key + value.
+        void advance(int per_entry) {
+            if (done) return;
+            for (int k = 0; k < per_entry; ++k) q = skip(buf, q);
+            if (!indefinite) --remaining;
+            settle();
+        }
+        friend bool operator==(const Cursor& a, const Cursor& b) {
+            if (a.done || b.done) return a.done == b.done;
+            return a.q == b.q;
+        }
+    };
 
     Head head() const { return read_head(pos_); }
 
@@ -315,8 +366,8 @@ public:
         auto h = head(); ensure(isFloat(), "CBOR: not a float");
         std::size_t q = pos_ + h.hlen;
         if (h.addl == 25) { uint16_t v = (uint16_t)((buf_[q] << 8) | buf_[q+1]); return decode_f16(v); }
-        if (h.addl == 26) { uint32_t v = (uint32_t)get_be(&buf_[q],4); float f; std::memcpy(&f,&v,4); return static_cast<double>(f); }
-        uint64_t v = get_be(&buf_[q],8); double d; std::memcpy(&d,&v,8); return d;
+        if (h.addl == 26) { uint32_t v = (uint32_t)get_be((buf_.data() + q),4); float f; std::memcpy(&f,&v,4); return static_cast<double>(f); }
+        uint64_t v = get_be((buf_.data() + q),8); double d; std::memcpy(&d,&v,8); return d;
     }
     bool     asBool()   const { auto h = head(); ensure(h.major==7 && (h.addl==20 || h.addl==21), "CBOR: not a bool"); return h.addl==21; }
 
@@ -324,16 +375,16 @@ public:
         auto h = head(); ensure(h.major==3, "CBOR: not a string");
         std::size_t q = pos_ + h.hlen;
         if (!h.indefinite) {
-            ensure(q + h.val <= buf_.size(), "CBOR: truncated string");
-            return std::string(reinterpret_cast<const char*>(&buf_[q]), static_cast<std::size_t>(h.val));
+            ensure(avail(buf_, q, h.val), "CBOR: truncated string");
+            return std::string(reinterpret_cast<const char*>((buf_.data() + q)), static_cast<std::size_t>(h.val));
         } else {
             std::string out;
             for (;;) {
                 ensure(q < buf_.size(), "CBOR: truncated indef tstr");
                 if (buf_[q] == 0xFF) break;
                 auto ch = read_head(q); ensure(ch.major==3 && !ch.indefinite, "CBOR: bad tstr chunk");
-                q += ch.hlen; ensure(q + ch.val <= buf_.size(), "CBOR: trunc");
-                out.append(reinterpret_cast<const char*>(&buf_[q]), static_cast<std::size_t>(ch.val));
+                q += ch.hlen; ensure(avail(buf_, q, ch.val), "CBOR: trunc");
+                out.append(reinterpret_cast<const char*>((buf_.data() + q)), static_cast<std::size_t>(ch.val));
                 q += ch.val;
             }
             return out;
@@ -342,15 +393,15 @@ public:
     std::string_view asStringView() const {
         auto h = head(); ensure(h.major==3, "CBOR: not a string");
         ensure(!h.indefinite, "CBOR: string is indefinite; use asString()");
-        std::size_t q = pos_ + h.hlen; ensure(q + h.val <= buf_.size(), "CBOR: trunc tstr");
-        return std::string_view(reinterpret_cast<const char*>(&buf_[q]), static_cast<std::size_t>(h.val));
+        std::size_t q = pos_ + h.hlen; ensure(avail(buf_, q, h.val), "CBOR: trunc tstr");
+        return std::string_view(reinterpret_cast<const char*>((buf_.data() + q)), static_cast<std::size_t>(h.val));
     }
 
     std::span<const std::byte> asBlob() const {
         auto h = head(); ensure(h.major==2, "CBOR: not a byte string");
         ensure(!h.indefinite, "CBOR: chunked byte string; fetch via asBlobVec()");
-        std::size_t q = pos_ + h.hlen; ensure(q + h.val <= buf_.size(), "CBOR: trunc bstr");
-        auto* p = reinterpret_cast<const std::byte*>(&buf_[q]);
+        std::size_t q = pos_ + h.hlen; ensure(avail(buf_, q, h.val), "CBOR: trunc bstr");
+        auto* p = reinterpret_cast<const std::byte*>((buf_.data() + q));
         return { p, static_cast<std::size_t>(h.val) };
     }
     std::vector<std::byte> asBlobVec() const {
@@ -358,16 +409,16 @@ public:
         std::size_t q = pos_ + h.hlen;
         std::vector<std::byte> out;
         if (!h.indefinite) {
-            ensure(q + h.val <= buf_.size(), "CBOR: trunc bstr");
-            auto* p = reinterpret_cast<const std::byte*>(&buf_[q]);
+            ensure(avail(buf_, q, h.val), "CBOR: trunc bstr");
+            auto* p = reinterpret_cast<const std::byte*>((buf_.data() + q));
             out.insert(out.end(), p, p + h.val);
         } else {
             for (;;) {
                 ensure(q < buf_.size(), "CBOR: trunc indef bstr");
                 if (buf_[q] == 0xFF) break;
                 auto ch = read_head(q); ensure(ch.major==2 && !ch.indefinite, "CBOR: bad bstr chunk");
-                q += ch.hlen; ensure(q + ch.val <= buf_.size(), "CBOR: trunc chunk");
-                auto* p = reinterpret_cast<const std::byte*>(&buf_[q]);
+                q += ch.hlen; ensure(avail(buf_, q, ch.val), "CBOR: trunc chunk");
+                auto* p = reinterpret_cast<const std::byte*>((buf_.data() + q));
                 out.insert(out.end(), p, p + ch.val);
                 q += ch.val;
             }
@@ -377,50 +428,31 @@ public:
 
     // ---- map interface ----
     bool contains(std::string_view key) const {
-        auto h = head(); if (!(h.major==5)) return false;
-        std::size_t q = pos_ + h.hlen;
-        if (!h.indefinite) {
-            for (uint64_t i=0;i<h.val;++i) {
-                // key
-                auto kh = read_head(q);
-                std::string_view ksv;
-                if (kh.major==3 && !kh.indefinite) {
-                    ensure(q + kh.hlen + kh.val <= buf_.size(), "CBOR: truncated map key");
-                    ksv = std::string_view(reinterpret_cast<const char*>(&buf_[q+kh.hlen]), static_cast<std::size_t>(kh.val));
-                } else {
-                    // fallback: decode key to string
-                    CborDeserializer keyv(buf_, q);
-                    std::string ks = keyv.asString();
-                    if (ks == key) return true;
-                    q = skip(q); // advance over key
-                    q = skip(q); // skip value
-                    continue;
-                }
-                if (ksv == key) return true;
-                q = skip(q); // key
-                q = skip(q); // value
-            }
-            return false;
-        } else {
-            for (;;) {
-                ensure(q < buf_.size(), "CBOR: trunc indef map");
-                if (buf_[q] == 0xFF) return false;
-                std::string k = CborDeserializer(buf_, q).asString();
-                q = skip(q); // key
-                if (k == key) return true;
-                q = skip(q); // value
-            }
+        if (head().major != 5) return false;
+        std::string scratch;
+        for (auto c = Cursor::at(buf_, pos_); !c.done; c.advance(2)) {
+            if (key_at(buf_, c.q, scratch) == key) return true;
         }
+        return false;
+    }
+
+    // Map key, or the key's text materialized into `scratch` when it is a
+    // chunked (indefinite-length) string.
+    static std::string_view key_at(std::span<const uint8_t> b, std::size_t q, std::string& scratch) {
+        auto kh = read_head(b, q);
+        if (kh.major==3 && !kh.indefinite) {
+            ensure(avail(b, q + kh.hlen, kh.val), "CBOR: truncated map key");
+            return std::string_view(reinterpret_cast<const char*>((b.data() + q + kh.hlen)), (std::size_t)kh.val);
+        }
+        scratch = CborDeserializer(b, q).asString();
+        return std::string_view(scratch);
     }
 
     struct KeysView {
         std::span<const uint8_t> buf;
         std::size_t start; // pos at start of map head
         struct iterator {
-            std::span<const uint8_t> buf{};
-            std::size_t q = 0; // current cursor (at next key head or break)
-            uint64_t remaining = 0; // for definite maps
-            bool indefinite = false;
+            Cursor c{};
             mutable std::string scratch;
 
             using iterator_category = std::forward_iterator_tag;
@@ -429,92 +461,17 @@ public:
             using difference_type   = std::ptrdiff_t;
             using reference         = std::string_view;
 
-            // Mirrors CborDeserializer::read_head()/skip() but operates on an
-            // explicit span instead of buf_ - every bounds check below has a
-            // matching one in the outer implementation; this copy must keep
-            // them in sync or a truncated map read through mapKeys() reads
-            // past the end of the buffer.
-            struct H { uint8_t major, addl; uint64_t val; std::size_t hlen; bool indefinite; };
-            static H read_head(std::span<const uint8_t> b, std::size_t p) {
-                ensure(p < b.size(), "CBOR: truncated");
-                uint8_t bb = b[p];
-                H h{}; h.major = bb>>5; h.addl=bb&0x1F; h.hlen=1; h.val=0; h.indefinite=false;
-                if (h.major==7) {
-                    if (h.addl==25) { ensure(p+3 <= b.size(), "CBOR: truncated f16"); h.val=2; }
-                    else if (h.addl==26) { ensure(p+5 <= b.size(), "CBOR: truncated f32"); h.val=4; }
-                    else if (h.addl==27) { ensure(p+9 <= b.size(), "CBOR: truncated f64"); h.val=8; }
-                    else if (h.addl==24) { ensure(p+2 <= b.size(), "CBOR: truncated simple(24)"); h.hlen=2; }
-                    else if (h.addl==31) { h.indefinite=true; }
-                    return h;
-                }
-                if (h.addl<24) { h.val=h.addl; }
-                else if (h.addl==24) { ensure(p+2 <= b.size(), "CBOR: truncated u8"); h.val=b[p+1]; h.hlen=2; }
-                else if (h.addl==25) { ensure(p+3 <= b.size(), "CBOR: truncated u16"); h.val=(uint64_t)b[p+1]<<8 | b[p+2]; h.hlen=3; }
-                else if (h.addl==26) { ensure(p+5 <= b.size(), "CBOR: truncated u32"); h.val=((uint64_t)b[p+1]<<24)|((uint64_t)b[p+2]<<16)|((uint64_t)b[p+3]<<8)|b[p+4]; h.hlen=5; }
-                else if (h.addl==27) { ensure(p+9 <= b.size(), "CBOR: truncated u64"); h.val=((uint64_t)b[p+1]<<56)|((uint64_t)b[p+2]<<48)|((uint64_t)b[p+3]<<40)|((uint64_t)b[p+4]<<32)|((uint64_t)b[p+5]<<24)|((uint64_t)b[p+6]<<16)|((uint64_t)b[p+7]<<8)|b[p+8]; h.hlen=9; }
-                else if (h.addl==31) { h.indefinite=true; }
-                return h;
-            }
-            static std::size_t skip(std::span<const uint8_t> b, std::size_t p) {
-                auto h = read_head(b,p); std::size_t q=p+h.hlen;
-                switch (h.major) {
-                    case 0: case 1: return q;
-                    case 2: case 3:
-                        if (!h.indefinite) { ensure(q + (std::size_t)h.val <= b.size(), "CBOR: truncated string/blob"); return q + (std::size_t)h.val; }
-                        for (;;) { ensure(q < b.size(), "CBOR: truncated indef str/blob"); if (b[q]==0xFF) return q+1; auto ch=read_head(b,q); q += ch.hlen + (std::size_t)ch.val; }
-                    case 4:
-                        if (!h.indefinite) { for (uint64_t i=0;i<h.val;++i) q=skip(b,q); return q; }
-                        for(;;){ ensure(q < b.size(), "CBOR: truncated indef arr"); if(b[q]==0xFF) return q+1; q=skip(b,q);}
-                    case 5:
-                        if (!h.indefinite) { for (uint64_t i=0;i<h.val;++i){ q=skip(b,q); q=skip(b,q);} return q; }
-                        for(;;){ ensure(q < b.size(), "CBOR: truncated indef map"); if(b[q]==0xFF) return q+1; q=skip(b,q); q=skip(b,q);}
-                    case 6: return skip(b,q);
-                    case 7:
-                        if (h.addl==25) return q+2; if (h.addl==26) return q+4; if (h.addl==27) return q+8; return q;
-                }
-                return q;
-            }
-
             reference operator*() const {
-                auto kh = read_head(buf, q);
-                if (kh.major==3 && !kh.indefinite) {
-                    ensure(q + kh.hlen + kh.val <= buf.size(), "CBOR: truncated map key");
-                    return std::string_view(reinterpret_cast<const char*>(&buf[q+kh.hlen]), (std::size_t)kh.val);
-                }
-                // fallback: materialize
-                CborDeserializer v(std::span<const uint8_t>(buf.data(), buf.size()), q);
-                scratch = v.asString();
-                return std::string_view(scratch);
+                ensure(!c.done, "CBOR: map iterator past the end");
+                return key_at(c.buf, c.q, scratch);
             }
-            iterator& operator++() {
-                if (indefinite) {
-                    if (buf[q]==0xFF) return *this; // already at end
-                    q = skip(buf,q); // key
-                    q = skip(buf,q); // value
-                } else {
-                    if (remaining==0) return *this;
-                    q = skip(buf,q); // key
-                    q = skip(buf,q); // value
-                    --remaining;
-                }
-                return *this;
-            }
+            iterator& operator++() { c.advance(2); return *this; }
             iterator operator++(int) { auto t=*this; ++(*this); return t; }
-            friend bool operator==(const iterator& a, const iterator& b){ return a.q==b.q && a.buf.data()==b.buf.data(); }
+            friend bool operator==(const iterator& a, const iterator& b){ return a.c == b.c; }
         };
 
-        iterator begin() const {
-            iterator it; it.buf = buf; auto h = iterator::read_head(buf, start); std::size_t q = start + h.hlen; it.q = q; it.indefinite = h.indefinite; it.remaining = h.indefinite ? 0 : (uint64_t)h.val; return it;
-        }
-        iterator end()   const {
-            iterator it; it.buf = buf; auto h = iterator::read_head(buf, start); if (!h.indefinite) {
-                // compute end pos
-                std::size_t q = start + h.hlen; for (uint64_t i=0;i<h.val;++i){ q = iterator::skip(buf,q); q = iterator::skip(buf,q);} it.q = q; it.indefinite=false; it.remaining=0; return it;
-            } else {
-                // find break
-                std::size_t q = start + h.hlen; for(;;){ ensure(q < buf.size(), "CBOR: truncated indef map"); if (buf[q]==0xFF){ it.q=q+1; break; } q = iterator::skip(buf,q); q = iterator::skip(buf,q);} it.indefinite=true; return it;
-            }
-        }
+        iterator begin() const { iterator it; it.c = Cursor::at(buf, start); return it; }
+        iterator end()   const { return iterator{}; }
     };
 
     KeysView mapKeys() const { auto h=head(); ensure(h.major==5, "CBOR: not a map"); return KeysView{ buf_, pos_ }; }
@@ -529,18 +486,10 @@ public:
     EntriesView mapEntries() const;
 
     CborDeserializer operator[](std::string_view key) const {
-        auto h = head(); ensure(h.major==5, "CBOR: not a map");
-        std::size_t q = pos_ + h.hlen;
-        if (!h.indefinite) {
-            for (uint64_t i=0;i<h.val;++i) {
-                CborDeserializer kview(buf_, q);
-                std::string k = kview.asString();
-                q = skip(q);
-                if (k == key) return CborDeserializer(buf_, q);
-                q = skip(q);
-            }
-        } else {
-            for(;;){ ensure(q<buf_.size(), "CBOR: trunc indef map"); if(buf_[q]==0xFF) break; CborDeserializer kview(buf_, q); std::string k = kview.asString(); q = skip(q); if (k==key) return CborDeserializer(buf_, q); q = skip(q);}        
+        ensure(head().major==5, "CBOR: not a map");
+        std::string scratch;
+        for (auto c = Cursor::at(buf_, pos_); !c.done; c.advance(2)) {
+            if (key_at(buf_, c.q, scratch) == key) return CborDeserializer(buf_, skip(c.q));
         }
         throw DeserializationError("CBOR: key not found: " + std::string(key));
     }
@@ -549,19 +498,17 @@ public:
     std::size_t arraySize() const {
         auto h = head(); ensure(h.major==4, "CBOR: not an array");
         if (!h.indefinite) return static_cast<std::size_t>(h.val);
-        std::size_t q = pos_ + h.hlen; std::size_t c=0; for(;;){ ensure(q<buf_.size(), "CBOR: trunc indef arr"); if(buf_[q]==0xFF) break; q = skip(q); ++c; } return c;
+        std::size_t n = 0;
+        for (auto c = Cursor::at(buf_, pos_); !c.done; c.advance(1)) ++n;
+        return n;
     }
     CborDeserializer operator[](std::size_t idx) const {
-        auto h = head(); ensure(h.major==4, "CBOR: not an array");
-        std::size_t q = pos_ + h.hlen;
-        if (!h.indefinite) {
-            if (idx >= h.val) throw DeserializationError("CBOR: index OOB");
-            for (std::size_t i=0;i<idx;++i) q = skip(q);
-            return CborDeserializer(buf_, q);
-        } else {
-            for (std::size_t i=0;;++i){ ensure(q<buf_.size(), "CBOR: trunc indef arr"); if (buf_[q]==0xFF) break; if (i==idx) return CborDeserializer(buf_, q); q = skip(q);}            
-            throw DeserializationError("CBOR: index OOB");
+        ensure(head().major==4, "CBOR: not an array");
+        std::size_t i = 0;
+        for (auto c = Cursor::at(buf_, pos_); !c.done; c.advance(1), ++i) {
+            if (i == idx) return CborDeserializer(buf_, c.q);
         }
+        throw DeserializationError("CBOR: index OOB");
     }
 
     // Sequential single-pass array walk -- avoids the O(n) re-scan-from-
@@ -587,24 +534,31 @@ private:
         }
     }
     void dump_rec(std::ostringstream& os, std::size_t p, int pad) const {
-        auto h = read_head(p); auto t = type_code(p); std::size_t q = p + h.hlen;
+        check_depth(static_cast<std::size_t>(pad / 2));
+        CborDeserializer v(buf_, p);
+        auto h = read_head(p); auto t = type_code(p);
         if (h.major==0) { os << t << '|' << h.val; }
-        else if (h.major==1) { long long x = -1 - (long long)h.val; os << t << '|' << x; }
-        else if (h.major==7 && (h.addl==25||h.addl==26||h.addl==27)) { os << t << '|' << CborDeserializer(buf_, p).asDouble(); }
+        else if (h.major==1) { os << t << '|'; if (h.val > uint64_t(INT64_MAX)) os << "-1-" << h.val; else os << -1 - (long long)h.val; }
+        else if (h.major==7 && (h.addl==25||h.addl==26||h.addl==27)) { os << t << '|' << v.asDouble(); }
         else if (h.major==7 && (h.addl==20||h.addl==21)) { os << t << "| " << (h.addl==21?"true":"false"); }
         else if (h.major==7 && h.addl==22) { os << t << "|null"; }
-        else if (h.major==3) {
-            if (!h.indefinite) { os << t << "|\"" << std::string(reinterpret_cast<const char*>(&buf_[q]), (std::size_t)h.val) << '"'; }
-            else { os << t << "|\"" << CborDeserializer(buf_, p).asString() << '"'; }
-        } else if (h.major==2) {
-            std::size_t total = 0; if (!h.indefinite) total = (std::size_t)h.val; else { for(;;){ if(buf_[q]==0xFF) break; auto ch = read_head(q); total += (std::size_t)ch.val; q += ch.hlen + (std::size_t)ch.val; } }
-            os << t << "[size=" << total << "]";
-        } else if (h.major==4) {
-            os << t << " [\n"; std::size_t n = arraySize(); std::size_t e = p + h.hlen; for (std::size_t i=0;i<n;++i){ indent(os, pad+2); dump_rec(os, e, pad+2); if (i+1<n) os << ","; os << "\n"; e = skip(e);} indent(os, pad); os << ']';
+        else if (h.major==3) { os << t << "|\"" << v.asString() << '"'; }
+        else if (h.major==2) { os << t << "[size=" << v.asBlobVec().size() << "]"; }
+        else if (h.major==4) {
+            os << t << " [\n"; bool first = true;
+            for (auto c = Cursor::at(buf_, p); !c.done; c.advance(1)) {
+                if (!first) { os << ",\n"; } first = false;
+                indent(os, pad+2); dump_rec(os, c.q, pad+2);
+            }
+            os << "\n"; indent(os, pad); os << ']';
         } else if (h.major==5) {
-            os << t << " {\n"; std::size_t q2 = p + h.hlen; std::size_t count = h.indefinite ? arraySize() : (std::size_t)h.val; // rough
-            std::size_t i=0; while (true){ if (h.indefinite && buf_[q2]==0xFF) { q2++; break; } indent(os, pad+2); os << '"' << CborDeserializer(buf_, q2).asString() << "\": "; q2 = skip(q2); dump_rec(os, q2, pad+2); q2 = skip(q2); if (++i < count) os << ","; os << "\n"; if (!h.indefinite && i>=count) break; }
-            indent(os, pad); os << '}';
+            os << t << " {\n"; bool first = true; std::string scratch;
+            for (auto c = Cursor::at(buf_, p); !c.done; c.advance(2)) {
+                if (!first) { os << ",\n"; } first = false;
+                indent(os, pad+2); os << '"' << key_at(buf_, c.q, scratch) << "\": ";
+                dump_rec(os, skip(c.q), pad+2);
+            }
+            os << "\n"; indent(os, pad); os << '}';
         } else {
             os << t;
         }
@@ -618,10 +572,7 @@ struct CborDeserializer::EntriesView {
     struct Entry { std::string_view key; CborDeserializer value; };
 
     struct iterator {
-        std::span<const uint8_t> buf{};
-        std::size_t q = 0; // current cursor (at next key head or break)
-        uint64_t remaining = 0; // for definite maps
-        bool indefinite = false;
+        Cursor c{};
         mutable std::string scratch;
 
         using iterator_category = std::forward_iterator_tag;
@@ -630,54 +581,18 @@ struct CborDeserializer::EntriesView {
         using difference_type   = std::ptrdiff_t;
         using reference         = Entry;
 
-        // Reuses KeysView::iterator's read_head()/skip() - same wire-format
-        // walk, kept as a single copy rather than re-duplicated here.
-
         reference operator*() const {
-            auto kh = KeysView::iterator::read_head(buf, q);
-            std::string_view key;
-            std::size_t val_pos;
-            if (kh.major==3 && !kh.indefinite) {
-                ensure(q + kh.hlen + kh.val <= buf.size(), "CBOR: truncated map key");
-                key = std::string_view(reinterpret_cast<const char*>(&buf[q+kh.hlen]), (std::size_t)kh.val);
-                val_pos = q + kh.hlen + (std::size_t)kh.val;
-            } else {
-                // fallback: materialize (chunked/indefinite string key)
-                CborDeserializer kview(buf, q);
-                scratch = kview.asString();
-                key = std::string_view(scratch);
-                val_pos = KeysView::iterator::skip(buf, q);
-            }
-            return Entry{ key, CborDeserializer(buf, val_pos) };
+            ensure(!c.done, "CBOR: map iterator past the end");
+            std::string_view key = key_at(c.buf, c.q, scratch);
+            return Entry{ key, CborDeserializer(c.buf, skip(c.buf, c.q)) };
         }
-        iterator& operator++() {
-            if (indefinite) {
-                if (buf[q]==0xFF) return *this; // already at end
-                q = KeysView::iterator::skip(buf,q); // key
-                q = KeysView::iterator::skip(buf,q); // value
-            } else {
-                if (remaining==0) return *this;
-                q = KeysView::iterator::skip(buf,q); // key
-                q = KeysView::iterator::skip(buf,q); // value
-                --remaining;
-            }
-            return *this;
-        }
+        iterator& operator++() { c.advance(2); return *this; }
         iterator operator++(int) { auto t=*this; ++(*this); return t; }
-        friend bool operator==(const iterator& a, const iterator& b) { return a.q==b.q && a.buf.data()==b.buf.data(); }
+        friend bool operator==(const iterator& a, const iterator& b) { return a.c == b.c; }
     };
 
-    iterator begin() const {
-        iterator it; it.buf = buf; auto h = KeysView::iterator::read_head(buf, start); std::size_t q = start + h.hlen; it.q = q; it.indefinite = h.indefinite; it.remaining = h.indefinite ? 0 : (uint64_t)h.val; return it;
-    }
-    iterator end() const {
-        iterator it; it.buf = buf; auto h = KeysView::iterator::read_head(buf, start);
-        if (!h.indefinite) {
-            std::size_t q = start + h.hlen; for (uint64_t i=0;i<h.val;++i){ q = KeysView::iterator::skip(buf,q); q = KeysView::iterator::skip(buf,q);} it.q = q; it.indefinite=false; it.remaining=0; return it;
-        } else {
-            std::size_t q = start + h.hlen; for(;;){ ensure(q < buf.size(), "CBOR: truncated indef map"); if (buf[q]==0xFF){ it.q=q+1; break; } q = KeysView::iterator::skip(buf,q); q = KeysView::iterator::skip(buf,q);} it.indefinite=true; return it;
-        }
-    }
+    iterator begin() const { iterator it; it.c = Cursor::at(buf, start); return it; }
+    iterator end()   const { return iterator{}; }
 };
 
 inline CborDeserializer::EntriesView CborDeserializer::mapEntries() const {
@@ -690,10 +605,7 @@ struct CborDeserializer::ElementsView {
     std::size_t start; // pos at start of array head
 
     struct iterator {
-        std::span<const uint8_t> buf{};
-        std::size_t q = 0;
-        uint64_t remaining = 0;
-        bool indefinite = false;
+        Cursor c{};
 
         using iterator_category = std::forward_iterator_tag;
         using iterator_concept  = std::forward_iterator_tag;
@@ -701,33 +613,17 @@ struct CborDeserializer::ElementsView {
         using difference_type   = std::ptrdiff_t;
         using reference         = CborDeserializer;
 
-        reference operator*() const { return CborDeserializer(buf, q); }
-        iterator& operator++() {
-            if (indefinite) {
-                if (buf[q]==0xFF) return *this;
-                q = KeysView::iterator::skip(buf,q);
-            } else {
-                if (remaining==0) return *this;
-                q = KeysView::iterator::skip(buf,q);
-                --remaining;
-            }
-            return *this;
+        reference operator*() const {
+            ensure(!c.done, "CBOR: array iterator past the end");
+            return CborDeserializer(c.buf, c.q);
         }
+        iterator& operator++() { c.advance(1); return *this; }
         iterator operator++(int) { auto t=*this; ++(*this); return t; }
-        friend bool operator==(const iterator& a, const iterator& b) { return a.q==b.q && a.buf.data()==b.buf.data(); }
+        friend bool operator==(const iterator& a, const iterator& b) { return a.c == b.c; }
     };
 
-    iterator begin() const {
-        iterator it; it.buf = buf; auto h = KeysView::iterator::read_head(buf, start); std::size_t q = start + h.hlen; it.q=q; it.indefinite=h.indefinite; it.remaining = h.indefinite?0:(uint64_t)h.val; return it;
-    }
-    iterator end() const {
-        iterator it; it.buf = buf; auto h = KeysView::iterator::read_head(buf, start);
-        if (!h.indefinite) {
-            std::size_t q = start+h.hlen; for(uint64_t i=0;i<h.val;++i) q=KeysView::iterator::skip(buf,q); it.q=q; it.indefinite=false; it.remaining=0; return it;
-        } else {
-            std::size_t q = start+h.hlen; for(;;){ ensure(q<buf.size(),"CBOR: truncated indef arr"); if(buf[q]==0xFF){it.q=q+1;break;} q=KeysView::iterator::skip(buf,q);} it.indefinite=true; return it;
-        }
-    }
+    iterator begin() const { iterator it; it.c = Cursor::at(buf, start); return it; }
+    iterator end()   const { return iterator{}; }
 };
 
 inline CborDeserializer::ElementsView CborDeserializer::elements() const {

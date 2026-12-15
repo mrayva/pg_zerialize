@@ -19,6 +19,7 @@
 
 #include <zerialize/zbuffer.hpp>
 #include <zerialize/errors.hpp>
+#include <zerialize/limits.hpp>
 
 namespace zerialize {
 namespace zera {
@@ -365,6 +366,7 @@ public:
 
             reference operator*() const {
                 if (i >= n) ZeraViewBase::fail("zera: KeysView deref out of range");
+                (void)self->env_ptr_at(std::uint32_t(cur - self->env_), 4);
                 const auto key_len = read_u16_le(cur);
                 (void)self->env_ptr_at(std::uint32_t(cur - self->env_), 4 + key_len + 16);
                 return std::string_view(reinterpret_cast<const char*>(cur + 4), key_len);
@@ -372,6 +374,7 @@ public:
 
             iterator& operator++() {
                 if (i >= n) return *this;
+                (void)self->env_ptr_at(std::uint32_t(cur - self->env_), 4);
                 const auto key_len = read_u16_le(cur);
                 const std::size_t adv = 4 + std::size_t(key_len) + 16;
                 const auto cur_ofs = std::uint32_t(cur - self->env_);
@@ -513,6 +516,7 @@ struct ZeraViewBase::EntriesView {
 
         reference operator*() const {
             if (i >= n) ZeraViewBase::fail("zera: EntriesView deref out of range");
+            (void)self->env_ptr_at(std::uint32_t(cur - self->env_), 4);
             const auto key_len = read_u16_le(cur);
             (void)self->env_ptr_at(std::uint32_t(cur - self->env_), 4 + key_len + 16);
             std::string_view key(reinterpret_cast<const char*>(cur + 4), key_len);
@@ -522,6 +526,7 @@ struct ZeraViewBase::EntriesView {
 
         iterator& operator++() {
             if (i >= n) return *this;
+            (void)self->env_ptr_at(std::uint32_t(cur - self->env_), 4);
             const auto key_len = read_u16_le(cur);
             const std::size_t adv = 4 + std::size_t(key_len) + 16;
             const auto cur_ofs = std::uint32_t(cur - self->env_);
@@ -571,8 +576,53 @@ class ZeraDeserializer final : public ZeraViewBase {
         arena_ = buf_ + h.arena_ofs;
         arena_len_ = buf.size() - h.arena_ofs;
 
-        require(h.root_ofs <= env_size_ - 16, "zera: root ValueRef out of bounds");
+        require(env_size_ >= 16 && h.root_ofs <= env_size_ - 16, "zera: root ValueRef out of bounds");
         vr_ = env_ + h.root_ofs;
+        validate_graph();
+    }
+
+    // Containers point at their payloads by offset, so a crafted envelope
+    // can make a container (indirectly) contain itself, or reference one
+    // subtree from many places so that walking it takes exponential time.
+    // A buffer without sharing holds at most env_size/16 ValueRefs (each is
+    // 16 bytes), so this walk fails as soon as it has accounted for more
+    // than that, and it applies the nesting limit.
+    //
+    // It reads only what it needs: an array's children are bounds-checked
+    // as one block and charged to the budget together, and only the tag byte
+    // of each child is read, to find the containers to descend into. Strings,
+    // blobs and scalars are left to their accessors, which check them anyway.
+    void validate_graph() const {
+        std::size_t budget = env_size_ / 16;
+        require(budget > 0, "zera: envelope too small");
+        --budget;                                   // the root ValueRef
+        validate_container(vr_, 0, budget);
+    }
+    void charge(std::size_t n, std::size_t& budget) const {
+        require(n <= budget, "zera: more values reachable than the envelope holds (cyclic or shared references)");
+        budget -= n;
+    }
+    void validate_container(const std::uint8_t* vr, std::size_t depth, std::size_t& budget) const {
+        const Tag t = Tag(vr[0]);
+        if (t != Tag::Array && t != Tag::Object) return;
+        check_depth(depth);
+        const std::uint32_t ofs = read_u32_le(vr + 4);
+        const std::uint32_t count = read_u32_le(env_ptr_at(ofs, 4));
+        if (t == Tag::Array) {
+            const auto* elems = env_ptr_at(ofs, 4 + 16 * std::size_t(count)) + 4;
+            charge(count, budget);
+            for (std::uint32_t i = 0; i < count; ++i)
+                validate_container(elems + 16 * std::size_t(i), depth + 1, budget);
+            return;
+        }
+        charge(count, budget);
+        std::size_t e = std::size_t(ofs) + 4;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint16_t key_len = read_u16_le(env_ptr_at(static_cast<std::uint32_t>(e), 4));
+            const auto* entry = env_ptr_at(static_cast<std::uint32_t>(e), 4 + std::size_t(key_len) + 16);
+            validate_container(entry + 4 + key_len, depth + 1, budget);
+            e += 4 + std::size_t(key_len) + 16;
+        }
     }
 
 public:

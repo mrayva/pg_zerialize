@@ -27,7 +27,13 @@ REGRESS = pg_zerialize pg_zerialize_core pg_zerialize_parity pg_zerialize_cache 
 # jsoncons (vendor/jsoncons, used by bson.hpp's writer) is vendored for the
 # same reason glaze is: libjsoncons-dev isn't apt-installable on the
 # Ubuntu release CI actually runs on -- see vendor/jsoncons/UPSTREAM.md.
-PG_CPPFLAGS = -std=c++23 -fPIC -Ivendor/zerialize/include -Ivendor/glaze/include -Ivendor/jsoncons/include
+#
+# ZERIALIZE_MAX_DEPTH=10000: zerialize's readers stop at 128 nesting levels
+# by default, as a stack-overflow backstop. Every recursive decoder in this
+# extension already stops at PostgreSQL's own stack-depth limit, and 128
+# would reject deep documents jsonb accepts (see
+# vendor/zerialize/UPSTREAM.md).
+PG_CPPFLAGS = -std=c++23 -fPIC -DZERIALIZE_MAX_DEPTH=10000 -Ivendor/zerialize/include -Ivendor/glaze/include -Ivendor/jsoncons/include
 SHLIB_LINK = -lstdc++ -lflatbuffers
 
 # Use C++ compiler

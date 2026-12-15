@@ -2,6 +2,8 @@
 
 #include <zerialize/concepts.hpp>
 #include <zerialize/raw_copy.hpp>
+#include <zerialize/limits.hpp>
+#include <string>
 
 namespace zerialize {
 
@@ -29,9 +31,26 @@ namespace zerialize {
  * operate on the Reader/Writer concepts directly.
  */
 
+namespace detail {
+// Count-first writers (MsgPack, CBOR, BEVE, ...) put a container's size in
+// its header before its children, so a reader whose count and iteration
+// disagree (corrupt input the reader didn't catch) would otherwise produce
+// output whose header contradicts its body.
+inline void check_count(std::size_t written, std::size_t declared) {
+    if (written != declared)
+        throw DeserializationError("zerialize: container yielded " + std::to_string(written) +
+                                   " children but declared " + std::to_string(declared));
+}
+} // namespace detail
+
 // ==== Generic bridge: Reader -> Writer ===============================
+//
+// `depth` is the nesting level of `v` (0 for a document root); past
+// kMaxDepth (limits.hpp) this throws DeserializationError rather than
+// recursing further. Callers normally use the two-argument form.
 template<class V, class W>
-inline void write_value(const V& v, W& w) {
+inline void write_value(const V& v, W& w, std::size_t depth) {
+    check_depth(depth);
     // v and w are the same wire format (see raw_copy.hpp) - v's bytes are
     // already a complete, valid encoding in w's own format, so copy them
     // straight through instead of decoding v and immediately re-encoding
@@ -80,14 +99,23 @@ inline void write_value(const V& v, W& w) {
         // back to that O(n^2) path only for protocols that don't (yet)
         // implement mapEntries().
         if constexpr (requires { v.mapEntries(); }) {
+            // mapSize(), where a protocol has it, reads the count from the
+            // map's header instead of walking every entry an extra time.
             std::size_t count = 0;
-            for (auto&& /*unused*/ _ : v.mapEntries()) (void)_, ++count;
+            if constexpr (requires { { v.mapSize() } -> std::convertible_to<std::size_t>; }) {
+                count = v.mapSize();
+            } else {
+                for (auto&& /*unused*/ _ : v.mapEntries()) (void)_, ++count;
+            }
 
             w.begin_map(count);
+            std::size_t written = 0;
             for (auto&& entry : v.mapEntries()) {
-                w.key(std::string(entry.key));
-                write_value(entry.value, w);
+                w.key(entry.key);
+                write_value(entry.value, w, depth + 1);
+                ++written;
             }
+            detail::check_count(written, count);
             w.end_map();
         } else {
             // mapKeys() returns a forward range of string_view (your StringViewRange).
@@ -96,8 +124,8 @@ inline void write_value(const V& v, W& w) {
 
             w.begin_map(count);
             for (std::string_view k : v.mapKeys()) {
-                w.key(std::string(k));
-                write_value(v[k], w);
+                w.key(k);
+                write_value(v[k], w, depth + 1);
             }
             w.end_map();
         }
@@ -111,9 +139,11 @@ inline void write_value(const V& v, W& w) {
         const std::size_t n = v.arraySize();
         w.begin_array(n);
         if constexpr (requires { v.elements(); }) {
-            for (auto&& elem : v.elements()) write_value(elem, w);
+            std::size_t written = 0;
+            for (auto&& elem : v.elements()) write_value(elem, w, depth + 1), ++written;
+            detail::check_count(written, n);
         } else {
-            for (std::size_t i = 0; i < n; ++i) write_value(v[i], w);
+            for (std::size_t i = 0; i < n; ++i) write_value(v[i], w, depth + 1);
         }
         w.end_array();
         return;
@@ -121,6 +151,11 @@ inline void write_value(const V& v, W& w) {
 
     // If a backend adds more types later:
     throw std::runtime_error("write_value: unsupported source type");
+}
+
+template<class V, class W>
+inline void write_value(const V& v, W& w) {
+    write_value(v, w, 0);
 }
 
 // ==== Convenience: convert from a source Reader to a destination Protocol

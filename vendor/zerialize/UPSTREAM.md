@@ -4,9 +4,44 @@ The vendored source is synchronized with:
 
 - Repository: <https://github.com/mrayva/zerialize> (fork of
   <https://github.com/colinator/zerialize>)
-- Commit: `6e9d417` (upstream: `Add BEVE raw-copy fast path; add
-  raw_copy_safe() per-value escape hatch`)
-- Commit date: 2026-08-27
+- Commit: `b99bc1e` (upstream: `BEVE: reject truncated documents instead of
+  decoding them partially`)
+- Commit date: 2026-12-15
+- Only `include/` is synchronized; the other top-level files here are an
+  older snapshot that isn't compiled.
+
+Bumped from `6e9d417` (2026-08-27) for the reader hardening that came out of
+an audit of zerialize against untrusted input (libFuzzer + review; see the
+fork's CHANGELOG, "Unreleased"): a nesting limit, bounds/overflow fixes in
+every protocol's reader (MsgPack, CBOR, BSON, Flex, Zera, Ion, BEVE), Flex
+buffer verification, Zera graph validation, and BEVE rejecting truncated
+documents (which used to decode as partial maps and `""` strings). This
+extension decodes untrusted `bytea` with those readers (`*_to_jsonb`,
+`*_populate_record(set)`), so the fixes apply here directly.
+
+How the merge was done:
+
+- Files with no local patch (`beve.hpp`, `ion.hpp`, `json.hpp`,
+  `translate.hpp`, `BEVE.md`, ...) and the new `limits.hpp`: copied
+  verbatim.
+- Locally patched files (`bson.hpp`, `cbor.hpp`, `flex.hpp`,
+  `msgpack.hpp`, `zera.hpp`): three-way merged (`git merge-file`, base
+  `6e9d417`). Every conflict was between this extension's writer patches
+  and upstream reader changes: kept the local writers (CBOR's RFC 8949
+  encoder, the MsgPack raw-append writer, Flex builder flags), took
+  upstream's readers. After the merge the local diff against upstream is
+  writer-side only, the same size as before.
+- `ZERIALIZE_MAX_DEPTH` is set to 10000 in the Makefile. zerialize's
+  default of 128 is a backstop for callers without their own guard; here
+  every recursive decoder already stops at PostgreSQL's stack-depth limit,
+  and at 128 MessagePack documents nested more than ~64 object/array pairs
+  deep (which jsonb accepts, and which this extension decoded before) were
+  rejected.
+- Verified: REGRESS 30/30 and the isolation test, on the normal build and
+  on an AddressSanitizer/UBSan build; SQL-level mutation fuzzing of every
+  `*_to_jsonb`/`*_populate_record(set)` under ASan.
+
+Previous bump (`32d04de` -> `6e9d417`):
 
 Bumped from the previous pin, `32d04de942b4b7c87dba358d97d7346ef9769cfd`
 (2026-08-14, found stale during a broader dependency-freshness audit -
@@ -129,7 +164,8 @@ commit this vendor tree previously tracked):
   from the fork (2026-08-14). Wraps glaze's zero-copy `lazy_beve_document`/
   `lazy_beve_view` for the reader; the writer is zerialize's own hand-rolled
   code, no glaze dependency there. Requires `-std=c++23` (this extension's
-  `PG_CPPFLAGS` was bumped from `-std=c++20`) and glaze v8.0.0, vendored
+  `PG_CPPFLAGS` was bumped from `-std=c++20`) and glaze (v8.3.0 here; the
+  fork itself pins v9.1.0), vendored
   under `vendor/glaze/` — see `vendor/glaze/UPSTREAM.md` for why that's
   vendored from source rather than via apt, and why only a pruned subset of
   glaze is included.

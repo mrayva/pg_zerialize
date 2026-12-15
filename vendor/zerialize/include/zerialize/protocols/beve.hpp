@@ -75,6 +75,10 @@ private:
     std::shared_ptr<Doc> doc_;
     View view_{};
     SynthKind synth_ = SynthKind::None;
+    // Text of a typed-string-array element (synth_ == StringElem). Decoded
+    // by zerialize itself rather than through a glaze view: see
+    // TypedStrings below.
+    std::string_view synth_str_{};
 
     struct ElemInfo {
         bool numeric = false;
@@ -173,6 +177,109 @@ private:
                       SynthKind synth)
         : owned_bytes_(std::move(owned)), doc_(std::move(doc)), view_(v), synth_(synth) {}
 
+    // Typed-string-array element.
+    BeveDeserializer(std::shared_ptr<const std::vector<uint8_t>> owned,
+                      std::shared_ptr<Doc> doc,
+                      View parent,
+                      std::string_view text)
+        : owned_bytes_(std::move(owned)), doc_(std::move(doc)), view_(parent),
+          synth_(SynthKind::StringElem), synth_str_(text) {}
+
+    // Sequential, bounds-checked reader for the elements of a typed string
+    // array ([header][count][len][bytes][len][bytes]...). glaze's own
+    // lazy operator[](i) rescans from the first element on every call
+    // (O(n^2) to read them all), and its compressed-int decoder returns
+    // "0, consumed 0 bytes" for a length cut off by the end of the buffer,
+    // so a truncated array makes that rescan loop in place up to the
+    // declared count - an effectively endless loop on a few bytes of input.
+    struct TypedStrings {
+        const char* p = nullptr;    // next element's length prefix
+        const char* end = nullptr;
+        std::size_t remaining = 0;
+
+        static std::size_t read_cint(const char*& p, const char* end) {
+            if (p >= end) throw DeserializationError("beve: truncated typed string array");
+            const std::uint8_t h = std::uint8_t(*p);
+            const std::size_t n = std::size_t(1) << (h & 0b11);      // 1, 2, 4 or 8 bytes
+            if (std::size_t(end - p) < n) throw DeserializationError("beve: truncated typed string array");
+            std::uint64_t v = 0;
+            for (std::size_t i = 0; i < n; ++i) v |= std::uint64_t(std::uint8_t(p[i])) << (8 * i);
+            p += n;
+            return std::size_t(v >> 2);
+        }
+        static TypedStrings at(const View& arr) {
+            TypedStrings ts;
+            ts.end = arr.beve_end();
+            ts.p = arr.data() + 1;                                     // past the header byte
+            ts.remaining = read_cint(ts.p, ts.end);
+            // Every element takes at least one byte, so a larger count is a lie.
+            if (ts.remaining > std::size_t(ts.end - ts.p))
+                throw DeserializationError("beve: typed string array count exceeds its data");
+            return ts;
+        }
+        std::string_view next() {
+            if (remaining == 0) throw DeserializationError("beve: typed string array index out of range");
+            const std::size_t len = read_cint(p, end);
+            if (len > std::size_t(end - p)) throw DeserializationError("beve: truncated typed string array element");
+            std::string_view sv(p, len);
+            p += len;
+            --remaining;
+            return sv;
+        }
+    };
+    // An array's declared element count, rejected if the bytes left in the
+    // buffer can't hold that many elements. glaze reports the header's
+    // count as-is, while its iterator stops at the end of the data, so
+    // without this check a corrupt array has one length for arraySize()
+    // and another for elements() (and a writer that puts the count up
+    // front, like MsgPack's, emits a header that disagrees with its body).
+    std::size_t checkedArrayCount() const {
+        const char* end = view_.beve_end();
+        const char* p = view_.data() + 1;                              // past the header byte
+        const std::size_t count = TypedStrings::read_cint(p, end);
+        const std::size_t avail = std::size_t(end - p);
+        std::size_t min_bytes = count;                                 // generic, string: >= 1 byte each
+        if (view_.is_typed_array()) {
+            const ElemInfo info = elementInfo();
+            if (info.numeric) {
+                static constexpr std::size_t widths[] = {1, 2, 4, 8, 16, 32, 64, 128};
+                const std::size_t w = widths[info.widthIdx & 7];
+                if (count > avail / w) throw DeserializationError("beve: array count exceeds its data");
+                return count;
+            }
+            if (info.isBool) min_bytes = count / 8 + (count % 8 != 0);
+        }
+        if (min_bytes > avail) throw DeserializationError("beve: array count exceeds its data");
+        return count;
+    }
+
+    // A map's declared entry count, rejected if the remaining bytes can't
+    // hold that many entries (each needs at least a 1-byte key length and
+    // a 1-byte value). Map iteration below stops after exactly this many
+    // entries: glaze's iterator just stops at the end of the buffer, so a
+    // truncated map used to decode as a shorter map without any error.
+    std::size_t checkedMapCount() const {
+        const char* end = view_.beve_end();
+        const char* p = view_.data() + 1;                              // past the header byte
+        const std::size_t count = TypedStrings::read_cint(p, end);
+        if (count > std::size_t(end - p) / 2) throw DeserializationError("beve: map count exceeds its data");
+        return count;
+    }
+
+    // A map key must lie inside the buffer (glaze doesn't check a key's
+    // length against the data that follows it).
+    static std::string_view checkedKey(const View& child) {
+        std::string_view k = child.key();
+        const char* end = child.beve_end();
+        if (k.data() == nullptr || k.data() > end || k.size() > std::size_t(end - k.data()))
+            throw DeserializationError("beve: map key runs past the end of the data");
+        return k;
+    }
+
+    bool isTypedStringArray() const {
+        return synth_ == SynthKind::None && view_.is_typed_array() && elementInfo().isString;
+    }
+
 public:
     // ---- ctors ----
     BeveDeserializer() { initFromBytes({0x00}); } // empty document = null
@@ -233,15 +340,18 @@ public:
         return *r;
     }
 
-    std::string asString() const {
-        auto r = view_.template get<std::string>();
-        if (!r) throw DeserializationError("beve: value is not a string");
-        return *r;
-    }
+    std::string asString() const { return std::string(asStringView()); }
+    // Decoded here rather than with glaze's get<string_view>(), which
+    // returned "" (no error) for a string whose bytes were cut off by the
+    // end of the buffer.
     std::string_view asStringView() const {
-        auto r = view_.template get<std::string_view>();
-        if (!r) throw DeserializationError("beve: value is not a string");
-        return *r;
+        if (synth_ == SynthKind::StringElem) return synth_str_;
+        if (!isString()) throw DeserializationError("beve: value is not a string");
+        const char* end = view_.beve_end();
+        const char* p = view_.data() + 1;                              // past the header byte
+        const std::size_t len = TypedStrings::read_cint(p, end);
+        if (len > std::size_t(end - p)) throw DeserializationError("beve: string runs past the end of the data");
+        return std::string_view(p, len);
     }
 
     // Blobs are written (and, for round-tripping, expected) as a BEVE typed
@@ -267,9 +377,11 @@ public:
     // ---- map interface ----
     struct KeysView {
         View v;
+        std::size_t count = 0;     // checkedMapCount()
 
         struct iterator {
             Iter it{};
+            std::size_t index = 0;
 
             using iterator_category = std::forward_iterator_tag;
             using iterator_concept  = std::forward_iterator_tag;
@@ -278,21 +390,27 @@ public:
             using reference         = std::string_view;
 
             iterator() = default;
-            explicit iterator(Iter i) : it(std::move(i)) {}
+            iterator(Iter i, std::size_t idx) : it(std::move(i)), index(idx) {}
 
-            reference operator*() const { return (*it).key(); }
-            iterator& operator++() { ++it; return *this; }
+            // Iteration runs for exactly the declared entry count; an entry
+            // the data doesn't actually contain fails checkChild().
+            reference operator*() const {
+                View child = *it;
+                checkChild(child, "map entry past the end of the data");
+                return checkedKey(child);
+            }
+            iterator& operator++() { ++it; ++index; return *this; }
             iterator operator++(int) { auto tmp = *this; ++(*this); return tmp; }
-            friend bool operator==(const iterator& a, const iterator& b) { return a.it == b.it; }
+            friend bool operator==(const iterator& a, const iterator& b) { return a.index == b.index; }
         };
 
-        iterator begin() const { return iterator{v.begin()}; }
-        iterator end()   const { return iterator{v.end()}; }
+        iterator begin() const { return iterator{v.begin(), 0}; }
+        iterator end()   const { return iterator{Iter{}, count}; }
     };
 
     KeysView mapKeys() const {
         if (!isMap()) throw DeserializationError("beve: value is not a map");
-        return KeysView{view_};
+        return KeysView{view_, checkedMapCount()};
     }
 
     // Like KeysView, but each dereference also hands back the value at that
@@ -322,11 +440,17 @@ public:
     // ---- array interface ----
     std::size_t arraySize() const {
         if (synth_ != SynthKind::None || !view_.is_array()) throw DeserializationError("beve: value is not an array");
-        return view_.size();
+        return checkedArrayCount();
     }
 
     BeveDeserializer operator[](std::size_t idx) const {
         if (synth_ != SynthKind::None || !view_.is_array()) throw DeserializationError("beve: value is not an array");
+        if (isTypedStringArray()) {
+            auto ts = TypedStrings::at(view_);
+            if (idx >= ts.remaining) throw DeserializationError("beve: array index out of range");
+            for (std::size_t i = 0; i < idx; ++i) (void)ts.next();
+            return BeveDeserializer(owned_bytes_, doc_, view_, ts.next());
+        }
         SynthKind childKind = SynthKind::None;
         if (view_.is_typed_array()) {
             childKind = synthKindFor(elementInfo());
@@ -418,6 +542,7 @@ struct BeveDeserializer::EntriesView {
         std::shared_ptr<const std::vector<uint8_t>> owned;
         std::shared_ptr<BeveDeserializer::Doc> doc;
         BeveDeserializer::Iter it{};
+        std::size_t index = 0;
 
         using iterator_category = std::forward_iterator_tag;
         using iterator_concept  = std::forward_iterator_tag;
@@ -426,25 +551,31 @@ struct BeveDeserializer::EntriesView {
         using reference         = Entry;
 
         iterator() = default;
-        iterator(std::shared_ptr<const std::vector<uint8_t>> o, std::shared_ptr<BeveDeserializer::Doc> d, BeveDeserializer::Iter i)
-            : owned(std::move(o)), doc(std::move(d)), it(std::move(i)) {}
+        iterator(std::shared_ptr<const std::vector<uint8_t>> o, std::shared_ptr<BeveDeserializer::Doc> d,
+                 BeveDeserializer::Iter i, std::size_t idx)
+            : owned(std::move(o)), doc(std::move(d)), it(std::move(i)), index(idx) {}
 
         reference operator*() const {
             BeveDeserializer::View child = *it;
-            return Entry{ child.key(), BeveDeserializer(owned, doc, child, BeveDeserializer::SynthKind::None) };
+            BeveDeserializer::checkChild(child, "map entry past the end of the data");
+            return Entry{ BeveDeserializer::checkedKey(child),
+                          BeveDeserializer(owned, doc, child, BeveDeserializer::SynthKind::None) };
         }
-        iterator& operator++() { ++it; return *this; }
+        iterator& operator++() { ++it; ++index; return *this; }
         iterator operator++(int) { auto tmp = *this; ++(*this); return tmp; }
-        friend bool operator==(const iterator& a, const iterator& b) { return a.it == b.it; }
+        // Exactly the declared entry count; see KeysView.
+        friend bool operator==(const iterator& a, const iterator& b) { return a.index == b.index; }
     };
 
-    iterator begin() const { return iterator{owned, doc, v.begin()}; }
-    iterator end()   const { return iterator{owned, doc, v.end()}; }
+    std::size_t count = 0;     // checkedMapCount()
+
+    iterator begin() const { return iterator{owned, doc, v.begin(), 0}; }
+    iterator end()   const { return iterator{owned, doc, BeveDeserializer::Iter{}, count}; }
 };
 
 inline BeveDeserializer::EntriesView BeveDeserializer::mapEntries() const {
     if (!isMap()) throw DeserializationError("beve: value is not a map");
-    return EntriesView{owned_bytes_, doc_, view_};
+    return EntriesView{owned_bytes_, doc_, view_, checkedMapCount()};
 }
 
 struct BeveDeserializer::ElementsView {
@@ -453,6 +584,7 @@ struct BeveDeserializer::ElementsView {
     BeveDeserializer::View v;
     bool typed = false;
     BeveDeserializer::SynthKind elemKind = BeveDeserializer::SynthKind::None;
+    std::size_t count = 0;     // checkedArrayCount()
 
     struct iterator {
         std::shared_ptr<const std::vector<uint8_t>> owned;
@@ -462,6 +594,9 @@ struct BeveDeserializer::ElementsView {
         bool typed = false;
         BeveDeserializer::SynthKind elemKind = BeveDeserializer::SynthKind::None;
         std::size_t index = 0;
+        // Typed string arrays: walked sequentially (see TypedStrings).
+        bool strings = false;
+        BeveDeserializer::TypedStrings ts{};
 
         using iterator_category = std::forward_iterator_tag;
         using iterator_concept  = std::forward_iterator_tag;
@@ -472,8 +607,13 @@ struct BeveDeserializer::ElementsView {
         iterator() = default;
 
         reference operator*() const {
+            if (strings) {
+                auto copy = ts;
+                return BeveDeserializer(owned, doc, v, copy.next());
+            }
             if (!typed) {
                 BeveDeserializer::View child = *git;
+                BeveDeserializer::checkChild(child, "array element past the end of the data");
                 return BeveDeserializer(owned, doc, child, BeveDeserializer::SynthKind::None);
             }
             BeveDeserializer::View child = v[index];
@@ -481,14 +621,15 @@ struct BeveDeserializer::ElementsView {
             return BeveDeserializer(owned, doc, child, elemKind);
         }
         iterator& operator++() {
-            if (!typed) ++git; else ++index;
+            if (strings) (void)ts.next();
+            else if (!typed) ++git;
+            ++index;
             return *this;
         }
         iterator operator++(int) { auto tmp = *this; ++(*this); return tmp; }
-        friend bool operator==(const iterator& a, const iterator& b) {
-            if (a.typed != b.typed) return false;
-            return a.typed ? (a.index == b.index) : (a.git == b.git);
-        }
+        // Position is the element index for every kind of array, so a walk
+        // yields exactly arraySize() elements (or throws on corrupt data).
+        friend bool operator==(const iterator& a, const iterator& b) { return a.index == b.index; }
     };
 
     iterator begin() const {
@@ -496,13 +637,16 @@ struct BeveDeserializer::ElementsView {
         it.owned = owned; it.doc = doc; it.typed = typed; it.elemKind = elemKind;
         if (typed) { it.v = v; it.index = 0; }
         else { it.git = v.begin(); }
+        if (typed && elemKind == BeveDeserializer::SynthKind::StringElem) {
+            it.strings = true;
+            it.ts = BeveDeserializer::TypedStrings::at(v);
+        }
         return it;
     }
     iterator end() const {
         iterator it;
         it.owned = owned; it.doc = doc; it.typed = typed; it.elemKind = elemKind;
-        if (typed) { it.v = v; it.index = v.size(); }
-        else { it.git = v.end(); }
+        it.index = count;
         return it;
     }
 };
@@ -511,7 +655,7 @@ inline BeveDeserializer::ElementsView BeveDeserializer::elements() const {
     if (synth_ != SynthKind::None || !view_.is_array()) throw DeserializationError("beve: value is not an array");
     bool isTypedArr = view_.is_typed_array();
     SynthKind childKind = isTypedArr ? synthKindFor(elementInfo()) : SynthKind::None;
-    return ElementsView{owned_bytes_, doc_, view_, isTypedArr, childKind};
+    return ElementsView{owned_bytes_, doc_, view_, isTypedArr, childKind, checkedArrayCount()};
 }
 
 // ===== Serializer (hand-rolled BEVE byte writer, no glaze dependency) ========

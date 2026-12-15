@@ -16,7 +16,7 @@ Implementation: `include/zerialize/protocols/beve.hpp`
 ## Dependency and C++ standard
 
 BEVE support is **opt-in** (`ZERIALIZE_ENABLE_BEVE`, default `OFF`), unlike zerialize's other
-protocol options. glaze is vendored via `FetchContent` (pinned to `v8.0.0`), and its own
+protocol options. glaze is vendored via `FetchContent` (pinned to `v9.1.0`), and its own
 `CMakeLists.txt` unconditionally requires `cxx_std_23` on its INTERFACE target. Linking it into
 zerialize's own INTERFACE target propagates that requirement to any consumer that enables the
 option — so enabling BEVE raises the C++ standard your project is compiled with from zerialize's

@@ -10,6 +10,7 @@
 #include <iostream>
 #include <zerialize/zbuffer.hpp>
 #include <zerialize/errors.hpp>
+#include <zerialize/limits.hpp>
 
 namespace zerialize {
 namespace flex {
@@ -376,27 +377,45 @@ protected:
 
     // No duplicate helpers here; FlexViewBase handles formatting/debug.
 
+    // flexbuffers::GetRoot() and every Reference accessor trust the offsets
+    // and widths stored in the buffer, so a crafted buffer makes them read
+    // anywhere in memory. flexbuffers::Verifier checks all of it once, up
+    // front: bounds, widths, alignment, nesting (kMaxDepth) and the total
+    // number of vectors visited, which also stops a buffer that shares one
+    // subtree many times from expanding exponentially when walked.
+    // An empty buffer still reads as null, as before.
+    static ::flexbuffers::Reference verified_root(const uint8_t* data, std::size_t n) {
+        if (n == 0) return ::flexbuffers::Reference{};
+        if (n >= std::size_t(FLATBUFFERS_MAX_BUFFER_SIZE))
+            throw DeserializationError("flex: buffer too large");
+        ::flexbuffers::Verifier verifier(data, n, /*reuse_tracker=*/nullptr,
+                                         /*check_alignment=*/true, /*max_depth=*/kMaxDepth);
+        if (!verifier.VerifyBuffer())
+            throw DeserializationError("flex: buffer failed verification");
+        return ::flexbuffers::GetRoot(data, n);
+    }
+
 public:
     // -------- constructors (owning) --------
     explicit FlexDeserializer(const std::vector<uint8_t>& buf)
       : FlexViewBase(), owned_(buf) {
-        ref_ = owned_.empty() ? ::flexbuffers::Reference{} : ::flexbuffers::GetRoot(owned_);
+        ref_ = verified_root(owned_.data(), owned_.size());
       }
 
     explicit FlexDeserializer(std::vector<uint8_t>&& buf)
       : FlexViewBase(), owned_(std::move(buf)) {
-        ref_ = owned_.empty() ? ::flexbuffers::Reference{} : ::flexbuffers::GetRoot(owned_);
+        ref_ = verified_root(owned_.data(), owned_.size());
       }
 
     // -------- constructors (non-owning / zero-copy) --------
     explicit FlexDeserializer(std::span<const uint8_t> bytes)
       : FlexViewBase(), view_(bytes) {
-        ref_ = view_.empty() ? ::flexbuffers::Reference{} : ::flexbuffers::GetRoot(view_.data(), view_.size());
+        ref_ = verified_root(view_.data(), view_.size());
       }
 
     explicit FlexDeserializer(const uint8_t* data, std::size_t n)
       : FlexViewBase(), view_(data, n) {
-        ref_ = (n == 0) ? ::flexbuffers::Reference{} : ::flexbuffers::GetRoot(data, n);
+        ref_ = verified_root(data, n);
       }
 
     explicit FlexDeserializer(const std::byte* data, std::size_t n)
@@ -531,14 +550,18 @@ namespace debugging {
     }
 
     // Original pointer-based overload
-    static void dump_flex(const uint8_t* data, size_t size) {
+    inline void dump_flex(const uint8_t* data, size_t size) {
+        if (size == 0 || !flexbuffers::VerifyBuffer(data, size)) {
+            std::cout << "<invalid flexbuffer>\n";
+            return;
+        }
         auto root = flexbuffers::GetRoot(data, size);
         print_ref(root);
         std::cout << "\n";
     }
 
     // Convenience overload for span (so you can pass k.buf() directly)
-    [[maybe_unused]] static void dump_flex(std::span<const uint8_t> bytes) {
+    inline void dump_flex(std::span<const uint8_t> bytes) {
         dump_flex(bytes.data(), bytes.size());
     }
 

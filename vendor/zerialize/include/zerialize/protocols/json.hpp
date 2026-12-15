@@ -2,6 +2,7 @@
 
 #include <string>
 #include <string_view>
+#include <limits>
 #include <span>
 #include <set>
 #include <iterator>
@@ -139,6 +140,14 @@ public:
         return *this;
     }
 
+    template<class T, class From>
+    static T narrow(From v) {
+        if (v < static_cast<From>(std::numeric_limits<T>::min()) ||
+            v > static_cast<From>(std::numeric_limits<T>::max()))
+            throw DeserializationError("JSON: integer out of range for the requested width");
+        return static_cast<T>(v);
+    }
+
     // --- predicates (strict bool) ---
     bool isNull()   const { return cur_ && yyjson_is_null(cur_); }
     bool isBool()   const { return cur_ && yyjson_is_bool(cur_); }
@@ -157,15 +166,28 @@ public:
     }
 
     // --- scalars ---
-    int8_t   asInt8()   const { check(yyjson_is_int,  "signed integer"); return static_cast<int8_t>(yyjson_get_sint(cur_)); }
-    int16_t  asInt16()  const { check(yyjson_is_int,  "signed integer"); return static_cast<int16_t>(yyjson_get_sint(cur_)); }
-    int32_t  asInt32()  const { check(yyjson_is_int,  "signed integer"); return static_cast<int32_t>(yyjson_get_sint(cur_)); }
-    int64_t  asInt64()  const { check(yyjson_is_int,  "signed integer"); return yyjson_get_sint(cur_); }
+    // Narrow accessors throw when the value doesn't fit, like every other
+    // protocol's reader (they used to truncate: 300 read as int8 gave 44).
+    // yyjson_is_int() is true for unsigned values too, so asInt64() must
+    // also reject an unsigned value above INT64_MAX instead of wrapping it.
+    int64_t  asInt64()  const {
+        check(yyjson_is_int, "signed integer");
+        if (yyjson_is_uint(cur_)) {
+            const uint64_t u = yyjson_get_uint(cur_);
+            if (u > uint64_t(std::numeric_limits<int64_t>::max()))
+                throw DeserializationError("JSON: integer out of int64 range");
+            return static_cast<int64_t>(u);
+        }
+        return yyjson_get_sint(cur_);
+    }
+    int8_t   asInt8()   const { return narrow<int8_t>(asInt64()); }
+    int16_t  asInt16()  const { return narrow<int16_t>(asInt64()); }
+    int32_t  asInt32()  const { return narrow<int32_t>(asInt64()); }
 
-    uint8_t  asUInt8()  const { check(yyjson_is_uint, "unsigned integer"); return static_cast<uint8_t>(yyjson_get_uint(cur_)); }
-    uint16_t asUInt16() const { check(yyjson_is_uint, "unsigned integer"); return static_cast<uint16_t>(yyjson_get_uint(cur_)); }
-    uint32_t asUInt32() const { check(yyjson_is_uint, "unsigned integer"); return static_cast<uint32_t>(yyjson_get_uint(cur_)); }
     uint64_t asUInt64() const { check(yyjson_is_uint, "unsigned integer"); return yyjson_get_uint(cur_); }
+    uint8_t  asUInt8()  const { return narrow<uint8_t>(asUInt64()); }
+    uint16_t asUInt16() const { return narrow<uint16_t>(asUInt64()); }
+    uint32_t asUInt32() const { return narrow<uint32_t>(asUInt64()); }
 
     float    asFloat()  const { check(yyjson_is_real, "float");  return static_cast<float>(yyjson_get_real(cur_)); }
     double   asDouble() const { check(yyjson_is_real, "float");  return yyjson_get_real(cur_); }
