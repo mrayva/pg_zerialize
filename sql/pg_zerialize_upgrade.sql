@@ -128,4 +128,17 @@ SELECT msgpack_to_jsonb(rows_to_msgpack_columnar(
 )) = '{"f1":[1,2],"f2":["a","b"]}'::jsonb AS msgpack_columnar_works;
 DROP TYPE pg_temp.upgrade_row;
 
+ALTER EXTENSION pg_zerialize UPDATE TO '1.13';
+SELECT extversion = '1.13' AS upgraded_to_1_13
+FROM pg_extension
+WHERE extname = 'pg_zerialize';
+SELECT count(*) AS columnar_aggs_present
+FROM pg_aggregate a JOIN pg_proc p ON p.oid = a.aggfnoid
+WHERE p.proname IN ('msgpack_columnar_agg', 'cbor_columnar_agg', 'zera_columnar_agg',
+                    'flexbuffers_columnar_agg', 'ion_columnar_agg', 'bson_columnar_agg',
+                    'beve_columnar_agg');
+SELECT msgpack_to_jsonb(msgpack_columnar_agg(ARRAY['f1', 'f2'], x, x::text ORDER BY x))
+       = '{"f1":[1,2],"f2":["1","2"]}'::jsonb AS msgpack_columnar_agg_works
+FROM generate_series(1, 2) x;
+
 DROP EXTENSION pg_zerialize;

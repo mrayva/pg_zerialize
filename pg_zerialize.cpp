@@ -223,6 +223,17 @@ extern "C" {
     Datum rows_to_bson_columnar(PG_FUNCTION_ARGS);
     Datum rows_to_beve_columnar(PG_FUNCTION_ARGS);
 
+    // Column aggregates: <fmt>_columnar_agg(names text[], VARIADIC "any")
+    // (see the "Column aggregates" comment above columnar_agg_transfn)
+    Datum columnar_agg_transfn(PG_FUNCTION_ARGS);
+    Datum msgpack_columnar_agg_final(PG_FUNCTION_ARGS);
+    Datum cbor_columnar_agg_final(PG_FUNCTION_ARGS);
+    Datum zera_columnar_agg_final(PG_FUNCTION_ARGS);
+    Datum flexbuffers_columnar_agg_final(PG_FUNCTION_ARGS);
+    Datum ion_columnar_agg_final(PG_FUNCTION_ARGS);
+    Datum bson_columnar_agg_final(PG_FUNCTION_ARGS);
+    Datum beve_columnar_agg_final(PG_FUNCTION_ARGS);
+
     PG_FUNCTION_INFO_V1(row_to_flexbuffers);
     PG_FUNCTION_INFO_V1(row_to_msgpack);
     PG_FUNCTION_INFO_V1(row_to_msgpack_slow);
@@ -303,6 +314,14 @@ extern "C" {
     PG_FUNCTION_INFO_V1(rows_to_ion_columnar);
     PG_FUNCTION_INFO_V1(rows_to_bson_columnar);
     PG_FUNCTION_INFO_V1(rows_to_beve_columnar);
+    PG_FUNCTION_INFO_V1(columnar_agg_transfn);
+    PG_FUNCTION_INFO_V1(msgpack_columnar_agg_final);
+    PG_FUNCTION_INFO_V1(cbor_columnar_agg_final);
+    PG_FUNCTION_INFO_V1(zera_columnar_agg_final);
+    PG_FUNCTION_INFO_V1(flexbuffers_columnar_agg_final);
+    PG_FUNCTION_INFO_V1(ion_columnar_agg_final);
+    PG_FUNCTION_INFO_V1(bson_columnar_agg_final);
+    PG_FUNCTION_INFO_V1(beve_columnar_agg_final);
 }
 
 /*
@@ -622,7 +641,13 @@ static std::unordered_map<Oid, std::string> enum_label_cache;
  * concurrent session's DDL, committed while this backend waited for a lock
  * on a nested type's relation, freed the outer row's schema mid-walk.)
  */
+// Schemas of the <fmt>_columnar_agg aggregates, keyed by their column names
+// and argument types (see columnar_agg_schema()). Retired and freed with the
+// row-type schemas: they hold the same per-type info, which a catalog change
+// can make stale. They own no tuple descriptor.
+static std::unordered_map<std::string, CachedSchema> agg_schema_cache;
 static bool caches_stale = false;
+static std::vector<decltype(agg_schema_cache)::node_type> retired_agg_schemas;
 static std::vector<decltype(schema_cache)::node_type> retired_schemas;
 static std::vector<decltype(enum_label_cache)::node_type> retired_enum_labels;
 
@@ -635,6 +660,9 @@ static void retire_stale_caches()
     while (!schema_cache.empty()) {
         retired_schemas.push_back(schema_cache.extract(schema_cache.begin()));
     }
+    while (!agg_schema_cache.empty()) {
+        retired_agg_schemas.push_back(agg_schema_cache.extract(agg_schema_cache.begin()));
+    }
     while (!enum_label_cache.empty()) {
         retired_enum_labels.push_back(enum_label_cache.extract(enum_label_cache.begin()));
     }
@@ -646,6 +674,7 @@ static void free_retired_caches()
         FreeTupleDesc(node.mapped().tupdesc);
     }
     retired_schemas.clear();
+    retired_agg_schemas.clear();
     retired_enum_labels.clear();
 }
 
@@ -783,6 +812,65 @@ static ConverterKind classify_type(Oid typid)
  * Get per-schema metadata with caching to avoid repeated catalog lookups and
  * repeated per-column type classification.
  */
+// One column's cached encoding info: its key in each format, how its type is
+// written, and the type details the writers need. Shared by the row-type
+// schema cache (get_cached_schema) and the column aggregates
+// (<fmt>_columnar_agg), which have no row type, only argument types.
+static CachedColumn build_cached_column(const char* name, int attnum, Oid typid)
+{
+    CachedColumn col;
+    col.attnum = attnum;
+    col.name = std::string(name);
+    col.msgpack_key_encoded = encode_msgpack_string_key(col.name);
+    col.msgpack_key_view = std::span<const uint8_t>();
+    col.msgpack_key_ptr = nullptr;
+    col.msgpack_key_len = 0;
+    col.zera_key_encoded = encode_zera_key(col.name);
+    col.msgpack_scalar_writer = nullptr;
+    col.msgpack_array_elem_writer = nullptr;
+    col.typid = typid;
+    col.kind = classify_type(col.typid);
+    col.msgpack_scalar_writer = select_msgpack_scalar_writer(col.kind);
+    col.typoutput = InvalidOid;
+    col.array_element_typid = InvalidOid;
+    col.array_element_typoutput = InvalidOid;
+    col.array_element_kind = ConverterKind::Fallback;
+    col.array_typlen = 0;
+    col.array_typbyval = false;
+    col.array_typalign = 'i';
+
+    if (col.kind == ConverterKind::Array) {
+        col.array_element_typid = get_element_type(col.typid);
+        if (OidIsValid(col.array_element_typid)) {
+            col.array_element_kind = classify_type(col.array_element_typid);
+            col.msgpack_array_elem_writer = select_msgpack_array_elem_writer(col.array_element_kind);
+            bool element_typisvarlena;
+            getTypeOutputInfo(col.array_element_typid,
+                              &col.array_element_typoutput,
+                              &element_typisvarlena);
+            get_typlenbyvalalign(col.array_element_typid,
+                                &col.array_typlen,
+                                &col.array_typbyval,
+                                &col.array_typalign);
+        }
+    }
+
+    if (col.kind == ConverterKind::Fallback || col.kind == ConverterKind::Array) {
+        bool typIsVarlena;
+        getTypeOutputInfo(col.typid, &col.typoutput, &typIsVarlena);
+    }
+    return col;
+}
+
+// Whether a column holds composite values (directly or as an array of
+// them), which the writers handle recursively.
+static bool column_is_recursive(const CachedColumn& col)
+{
+    return col.kind == ConverterKind::Composite ||
+           (col.kind == ConverterKind::Array &&
+            col.array_element_kind == ConverterKind::Composite);
+}
+
 static const CachedSchema& get_cached_schema(Oid tupType, int32 tupTypmod)
 {
     retire_stale_caches();
@@ -813,59 +901,12 @@ static const CachedSchema& get_cached_schema(Oid tupType, int32 tupTypmod)
             continue;
         }
 
-        CachedColumn col;
-        col.attnum = i + 1;
-        col.name = std::string(NameStr(att->attname));
-        col.msgpack_key_encoded = encode_msgpack_string_key(col.name);
-        col.msgpack_key_view = std::span<const uint8_t>();
-        col.msgpack_key_ptr = nullptr;
-        col.msgpack_key_len = 0;
-        col.zera_key_encoded = encode_zera_key(col.name);
-        col.msgpack_scalar_writer = nullptr;
-        col.msgpack_array_elem_writer = nullptr;
-        col.typid = att->atttypid;
-        col.kind = classify_type(col.typid);
-        col.msgpack_scalar_writer = select_msgpack_scalar_writer(col.kind);
-        col.typoutput = InvalidOid;
-        col.array_element_typid = InvalidOid;
-        col.array_element_typoutput = InvalidOid;
-        col.array_element_kind = ConverterKind::Fallback;
-        col.array_typlen = 0;
-        col.array_typbyval = false;
-        col.array_typalign = 'i';
-
-        if (col.kind == ConverterKind::Array) {
-            col.array_element_typid = get_element_type(col.typid);
-            if (OidIsValid(col.array_element_typid)) {
-                col.array_element_kind = classify_type(col.array_element_typid);
-                col.msgpack_array_elem_writer = select_msgpack_array_elem_writer(col.array_element_kind);
-                bool element_typisvarlena;
-                getTypeOutputInfo(col.array_element_typid,
-                                  &col.array_element_typoutput,
-                                  &element_typisvarlena);
-                get_typlenbyvalalign(col.array_element_typid,
-                                    &col.array_typlen,
-                                    &col.array_typbyval,
-                                    &col.array_typalign);
-            }
-        }
-
-        // All protocols' fast writers accept the same column kinds
-        // (including Composite/Array-of-Composite, handled recursively via
-        // schema_recursive_supported() below), so a single is_fast_column()
-        // gate applies uniformly.
+        CachedColumn col = build_cached_column(NameStr(att->attname), i + 1, att->atttypid);
         if (!is_fast_column(col)) {
             schema.fast_supported = false;
         }
-        if (col.kind == ConverterKind::Composite ||
-            (col.kind == ConverterKind::Array &&
-             col.array_element_kind == ConverterKind::Composite)) {
+        if (column_is_recursive(col)) {
             schema.has_recursive_columns = true;
-        }
-
-        if (col.kind == ConverterKind::Fallback || col.kind == ConverterKind::Array) {
-            bool typIsVarlena;
-            getTypeOutputInfo(col.typid, &col.typoutput, &typIsVarlena);
         }
 
         schema.columns.push_back(std::move(col));
@@ -5717,6 +5758,400 @@ static bytea* array_to_binary_columnar(ArrayType* arr, const char* format_name)
     pfree(nulls);
     return result;
 }
+
+// ===== Column aggregates ====================================================
+//
+// <fmt>_columnar_agg(names text[], VARIADIC "any") builds the same document
+// as rows_to_<fmt>_columnar(array_agg(row)) - {"name1": [v,v,...], ...}, one
+// array per column, values in aggregation order - from the column values
+// themselves:
+//
+//     SELECT msgpack_columnar_agg(ARRAY['price', 'exchange'], price, exchange)
+//     FROM trades GROUP BY ...
+//
+// rows_to_<fmt>_columnar(array_agg(t)) makes PostgreSQL form a composite
+// datum for every row (the whole-row reference), copy it into the array,
+// and build the array; the encoder then takes the array apart and deforms
+// every row again. Here each value is copied once, into this aggregate's
+// per-column buffers, and encoded from there.
+//
+// Column names come from the first argument, which must be a constant (a
+// literal or a parameter), so every row uses the same names. Argument types
+// must be known (cast an untyped literal). Column types are those
+// rows_to_<fmt>_columnar accepts: no composite or array-of-composite
+// columns. No rows gives NULL, as array_agg does.
+
+struct ColumnarAggState {
+    const CachedSchema* schema;  // agg_schema_cache entry; see the cache's comment
+    int ncols;
+    int nrows;
+    int capacity;
+    Datum** values;  // [ncols][capacity]
+    bool** nulls;    // [ncols][capacity]
+    bool* typbyval;
+    int16* typlen;
+    MemoryContext ctx;  // the aggregate's memory context
+    char* arena;        // bump allocator for copied by-reference values
+    size_t arena_left;
+};
+
+// Values copied into the arena are packed into blocks of this size; a value
+// larger than kColumnarAggBigValue gets its own allocation.
+static constexpr size_t kColumnarAggArenaBlock = 64 * 1024;
+static constexpr size_t kColumnarAggBigValue = 8 * 1024;
+
+static void* columnar_agg_alloc(ColumnarAggState* st, size_t len)
+{
+    len = MAXALIGN(len);
+    if (len > kColumnarAggBigValue) {
+        return MemoryContextAlloc(st->ctx, len);
+    }
+    if (len > st->arena_left) {
+        st->arena = (char*) MemoryContextAlloc(st->ctx, kColumnarAggArenaBlock);
+        st->arena_left = kColumnarAggArenaBlock;
+    }
+    void* p = st->arena;
+    st->arena += len;
+    st->arena_left -= len;
+    return p;
+}
+
+// The cached schema for these column names and types, built on first use.
+// Returns nullptr if a C++ exception was caught (reported by the caller).
+static const CachedSchema* columnar_agg_schema(const char* const* names, const Oid* types, int ncols)
+{
+    retire_stale_caches();
+    std::string key;
+    for (int i = 0; i < ncols; i++) {
+        key.append(reinterpret_cast<const char*>(&types[i]), sizeof(Oid));
+        key.append(names[i]);
+        key.push_back('\0');
+    }
+    auto it = agg_schema_cache.find(key);
+    if (it != agg_schema_cache.end()) {
+        return &it->second;
+    }
+    CachedSchema schema;
+    schema.tupdesc = nullptr;
+    schema.use_deform_access = false;
+    schema.has_recursive_columns = false;
+    schema.fast_supported = true;
+    schema.columns.reserve(static_cast<size_t>(ncols));
+    for (int i = 0; i < ncols; i++) {
+        CachedColumn col = build_cached_column(names[i], i + 1, types[i]);
+        if (!is_fast_column(col)) {
+            schema.fast_supported = false;
+        }
+        if (column_is_recursive(col)) {
+            schema.has_recursive_columns = true;
+        }
+        schema.columns.push_back(std::move(col));
+        CachedColumn& back = schema.columns.back();
+        back.msgpack_key_view = back.msgpack_key_encoded;
+        back.msgpack_key_ptr = back.msgpack_key_encoded.data();
+        back.msgpack_key_len = back.msgpack_key_encoded.size();
+    }
+    schema.msgpack_map_header_encoded = encode_msgpack_map_header(schema.columns.size());
+    schema.msgpack_map_header_ptr = schema.msgpack_map_header_encoded.data();
+    schema.msgpack_map_header_len = schema.msgpack_map_header_encoded.size();
+    auto [inserted_it, inserted] = agg_schema_cache.emplace(std::move(key), std::move(schema));
+    (void)inserted;
+    return &inserted_it->second;
+}
+
+static ColumnarAggState* columnar_agg_init(FunctionCallInfo fcinfo, MemoryContext aggctx)
+{
+    if (PG_ARGISNULL(1)) {
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("column names must not be NULL")));
+    }
+    // Inside a transition function the arguments are executor parameters,
+    // so check the aggregate call itself: its first argument must be a
+    // constant (planning folds ARRAY['a', 'b'] into one) or a query
+    // parameter.
+    Aggref* aggref = AggGetAggref(fcinfo);
+    Node* names_expr = (aggref && aggref->args != NIL)
+                           ? (Node*) ((TargetEntry*) linitial(aggref->args))->expr
+                           : nullptr;
+    if (!names_expr || !(IsA(names_expr, Const) ||
+                         (IsA(names_expr, Param) &&
+                          ((Param*) names_expr)->paramkind == PARAM_EXTERN))) {
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("column names must be a constant"),
+                 errhint("Pass them as an array literal, e.g. ARRAY['price', 'exchange'].")));
+    }
+    if (get_fn_expr_variadic(fcinfo->flinfo)) {
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("column values must be passed as separate arguments, not as a VARIADIC array")));
+    }
+    const int ncols = PG_NARGS() - 2;
+    if (ncols < 1) {
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("at least one column value is required")));
+    }
+
+    ArrayType* names_arr = PG_GETARG_ARRAYTYPE_P(1);
+    Datum* name_datums;
+    bool* name_nulls;
+    int nnames;
+    if (ARR_NDIM(names_arr) > 1) {
+        ereport(ERROR,
+                (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
+                 errmsg("column names must be a one-dimensional array")));
+    }
+    deconstruct_array_builtin(names_arr, TEXTOID, &name_datums, &name_nulls, &nnames);
+    if (nnames != ncols) {
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("%d column name(s) given for %d column value(s)", nnames, ncols)));
+    }
+    const char** names = (const char**) palloc(sizeof(char*) * ncols);
+    Oid* types = (Oid*) palloc(sizeof(Oid) * ncols);
+    for (int i = 0; i < ncols; i++) {
+        if (name_nulls[i]) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                     errmsg("column name %d is NULL", i + 1)));
+        }
+        names[i] = TextDatumGetCString(name_datums[i]);
+        for (int j = 0; j < i; j++) {
+            if (strcmp(names[i], names[j]) == 0) {
+                ereport(ERROR,
+                        (errcode(ERRCODE_DUPLICATE_COLUMN),
+                         errmsg("column name \"%s\" is given more than once", names[i])));
+            }
+        }
+        types[i] = get_fn_expr_argtype(fcinfo->flinfo, i + 2);
+        if (!OidIsValid(types[i]) || types[i] == UNKNOWNOID) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INDETERMINATE_DATATYPE),
+                     errmsg("could not determine the data type of column \"%s\"", names[i]),
+                     errhint("Add an explicit cast to the value.")));
+        }
+    }
+
+    const CachedSchema* schema = nullptr;
+    try {
+        schema = columnar_agg_schema(names, types, ncols);
+    } catch (const std::exception& ex) {
+        pgz_catch(ex.what());
+    } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        ereport(ERROR,
+                (errcode(ERRCODE_INTERNAL_ERROR),
+                 errmsg("columnar aggregate setup failed"),
+                 pgz_caught_what() ? errdetail("%s", pgz_caught_what()) : 0));
+    }
+    if (!schema->fast_supported || schema->has_recursive_columns) {
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("columnar aggregation does not support these column types"),
+                 errdetail("Contains a column type outside the columnar path's scope "
+                           "(e.g. a composite or array-of-composite column).")));
+    }
+
+    ColumnarAggState* st = (ColumnarAggState*) MemoryContextAllocZero(aggctx, sizeof(ColumnarAggState));
+    st->schema = schema;
+    st->ncols = ncols;
+    st->capacity = 64;
+    st->ctx = aggctx;
+    st->values = (Datum**) MemoryContextAlloc(aggctx, sizeof(Datum*) * ncols);
+    st->nulls = (bool**) MemoryContextAlloc(aggctx, sizeof(bool*) * ncols);
+    st->typbyval = (bool*) MemoryContextAlloc(aggctx, sizeof(bool) * ncols);
+    st->typlen = (int16*) MemoryContextAlloc(aggctx, sizeof(int16) * ncols);
+    for (int i = 0; i < ncols; i++) {
+        st->values[i] = (Datum*) MemoryContextAlloc(aggctx, sizeof(Datum) * st->capacity);
+        st->nulls[i] = (bool*) MemoryContextAlloc(aggctx, sizeof(bool) * st->capacity);
+        get_typlenbyval(types[i], &st->typlen[i], &st->typbyval[i]);
+    }
+    pfree(names);
+    pfree(types);
+    return st;
+}
+
+Datum
+columnar_agg_transfn(PG_FUNCTION_ARGS)
+{
+    MemoryContext aggctx;
+    if (!AggCheckCallContext(fcinfo, &aggctx)) {
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("columnar_agg_transfn called in non-aggregate context")));
+    }
+    ColumnarAggState* st = PG_ARGISNULL(0) ? columnar_agg_init(fcinfo, aggctx)
+                                           : (ColumnarAggState*) PG_GETARG_POINTER(0);
+
+    if (st->nrows == st->capacity) {
+        if (st->capacity > (int) (MaxAllocSize / sizeof(Datum) / 2)) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                     errmsg("too many rows in one columnar aggregate group")));
+        }
+        st->capacity *= 2;
+        for (int c = 0; c < st->ncols; c++) {
+            st->values[c] = (Datum*) repalloc(st->values[c], sizeof(Datum) * st->capacity);
+            st->nulls[c] = (bool*) repalloc(st->nulls[c], sizeof(bool) * st->capacity);
+        }
+    }
+
+    const int r = st->nrows;
+    for (int c = 0; c < st->ncols; c++) {
+        const int argno = c + 2;
+        if (PG_ARGISNULL(argno)) {
+            st->values[c][r] = (Datum) 0;
+            st->nulls[c][r] = true;
+            continue;
+        }
+        Datum v = PG_GETARG_DATUM(argno);
+        st->nulls[c][r] = false;
+        if (st->typbyval[c]) {
+            st->values[c][r] = v;
+        } else if (st->typlen[c] == -1) {
+            // Detoasts compressed or out-of-line values; a short in-line
+            // value is kept with its 1-byte header, as the writers accept.
+            struct varlena* src = (struct varlena*) DatumGetPointer(v);
+            struct varlena* flat = pg_detoast_datum_packed(src);
+            const size_t len = VARSIZE_ANY(flat);
+            void* dst = columnar_agg_alloc(st, len);
+            memcpy(dst, flat, len);
+            if (flat != src) {
+                pfree(flat);
+            }
+            st->values[c][r] = PointerGetDatum(dst);
+        } else {
+            const size_t len = st->typlen[c] == -2 ? strlen(DatumGetCString(v)) + 1
+                                                   : (size_t) st->typlen[c];
+            void* dst = columnar_agg_alloc(st, len);
+            memcpy(dst, DatumGetPointer(v), len);
+            st->values[c][r] = PointerGetDatum(dst);
+        }
+    }
+    st->nrows++;
+    PG_RETURN_POINTER(st);
+}
+
+static void msgpack_write_columnar_agg(z::MsgPackSerializer& writer, const ColumnarAggState* st)
+{
+    const CachedSchema& schema = *st->schema;
+    if (schema.columns.size() > 15) {
+        writer.begin_map_preencoded(schema.msgpack_map_header_ptr, schema.msgpack_map_header_len);
+    } else {
+        writer.begin_map(schema.columns.size());
+    }
+    for (int c = 0; c < st->ncols; c++) {
+        const CachedColumn& col = schema.columns[static_cast<size_t>(c)];
+        writer.key_preencoded(col.msgpack_key_ptr, col.msgpack_key_len);
+        writer.begin_array(static_cast<size_t>(st->nrows));
+        const Datum* values = st->values[c];
+        const bool* nulls = st->nulls[c];
+        for (int r = 0; r < st->nrows; r++) {
+            if ((r & 1023) == 0) {
+                pgz_check_cancel();
+            }
+            col.msgpack_scalar_writer(writer, col, values[r], nulls[r]);
+        }
+        writer.end_array();
+    }
+    writer.end_map();
+}
+
+static void zera_write_columnar_agg(z::zera::Serializer& writer, const ColumnarAggState* st)
+{
+    const CachedSchema& schema = *st->schema;
+    writer.begin_map(schema.columns.size());
+    for (int c = 0; c < st->ncols; c++) {
+        const CachedColumn& col = schema.columns[static_cast<size_t>(c)];
+        writer.key_preencoded(col.zera_key_encoded);
+        writer.begin_array(static_cast<size_t>(st->nrows));
+        for (int r = 0; r < st->nrows; r++) {
+            if ((r & 1023) == 0) {
+                pgz_check_cancel();
+            }
+            zera_write_scalar(writer, col, st->values[c][r], st->nulls[c][r]);
+        }
+        writer.end_array();
+    }
+    writer.end_map();
+}
+
+template<typename Serializer>
+static void write_columnar_agg_generic(Serializer& writer, const ColumnarAggState* st)
+{
+    const CachedSchema& schema = *st->schema;
+    writer.begin_map(schema.columns.size());
+    for (int c = 0; c < st->ncols; c++) {
+        const CachedColumn& col = schema.columns[static_cast<size_t>(c)];
+        writer.key(col.name);
+        writer.begin_array(static_cast<size_t>(st->nrows));
+        for (int r = 0; r < st->nrows; r++) {
+            if ((r & 1023) == 0) {
+                pgz_check_cancel();
+            }
+            write_scalar_generic(writer, col, st->values[c][r], st->nulls[c][r]);
+        }
+        writer.end_array();
+    }
+    writer.end_map();
+}
+
+template<typename Protocol>
+static Datum columnar_agg_final(FunctionCallInfo fcinfo, const char* format_name)
+{
+    if (PG_ARGISNULL(0)) {
+        PG_RETURN_NULL();
+    }
+    // Final functions may run more than once per group (e.g. in a window
+    // aggregate); the state is only read here.
+    const ColumnarAggState* st = (const ColumnarAggState*) PG_GETARG_POINTER(0);
+    bytea* result = nullptr;
+    try {
+        typename Protocol::RootSerializer rs;
+        typename Protocol::Serializer writer(rs);
+        if constexpr (std::is_same_v<Protocol, z::MsgPack>) {
+            msgpack_write_columnar_agg(writer, st);
+        } else if constexpr (std::is_same_v<Protocol, z::Zera>) {
+            zera_write_columnar_agg(writer, st);
+        } else {
+            write_columnar_agg_generic(writer, st);
+        }
+        z::ZBuffer buffer = rs.finish();
+        std::span<const uint8_t> data = buffer.buf();
+        size_t len = data.size();
+        result = pgz_alloc_result_bytea(len);
+        SET_VARSIZE(result, len + VARHDRSZ);
+        memcpy(VARDATA(result), data.data(), len);
+    } catch (const std::exception& ex) {
+        pgz_catch(ex.what());
+    } catch (...) {
+        pgz_catch(nullptr);
+    }
+    if (pgz_caught()) {
+        if (pgz_caught_what() != nullptr) {
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("columnar %s aggregation failed", format_name),
+                     errdetail("%s", pgz_caught_what())));
+        }
+        ereport(ERROR,
+                (errcode(ERRCODE_INTERNAL_ERROR),
+                 errmsg("columnar %s aggregation failed with unknown exception", format_name)));
+    }
+    PG_RETURN_BYTEA_P(result);
+}
+
+Datum msgpack_columnar_agg_final(PG_FUNCTION_ARGS) { return columnar_agg_final<z::MsgPack>(fcinfo, "MessagePack"); }
+Datum cbor_columnar_agg_final(PG_FUNCTION_ARGS) { return columnar_agg_final<z::CBOR>(fcinfo, "CBOR"); }
+Datum zera_columnar_agg_final(PG_FUNCTION_ARGS) { return columnar_agg_final<z::Zera>(fcinfo, "ZERA"); }
+Datum flexbuffers_columnar_agg_final(PG_FUNCTION_ARGS) { return columnar_agg_final<z::Flex>(fcinfo, "FlexBuffers"); }
+Datum ion_columnar_agg_final(PG_FUNCTION_ARGS) { return columnar_agg_final<z::Ion>(fcinfo, "Ion"); }
+Datum bson_columnar_agg_final(PG_FUNCTION_ARGS) { return columnar_agg_final<z::Bson>(fcinfo, "BSON"); }
+Datum beve_columnar_agg_final(PG_FUNCTION_ARGS) { return columnar_agg_final<z::Beve>(fcinfo, "BEVE"); }
 
 /*
  * Convert a PostgreSQL record (HeapTupleHeader) to a zerialize dynamic map

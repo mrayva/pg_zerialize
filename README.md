@@ -86,6 +86,30 @@ SELECT rows_to_flexbuffers(array_agg(users.*)) FROM users;
 Batch functions return one protocol array containing row maps. They accept a
 one-dimensional array of composite records and preserve null records.
 
+## Columnar Batches
+
+```sql
+-- From an array of rows:
+SELECT rows_to_msgpack_columnar(array_agg(t)) FROM trades t GROUP BY exchange;
+
+-- From the column values, as an aggregate (1.13):
+SELECT msgpack_columnar_agg(ARRAY['price', 'size'], price, size)
+FROM trades GROUP BY exchange;
+```
+
+Both return one document with an array per column, values in row order:
+`{"price": [...], "size": [...]}`. All seven formats have both forms
+(`rows_to_<fmt>_columnar`, `<fmt>_columnar_agg`), and for the same rows they
+produce identical bytes. Column types must be flat: no composite or
+array-of-composite columns.
+
+`<fmt>_columnar_agg(names text[], VARIADIC "any")` skips building a row value
+and an array for every row; each value is copied once and encoded from there.
+Measured against `rows_to_msgpack_columnar(array_agg(...))` in GROUP BY
+queries over 400-page ranges: 7.9 s -> 7.1 s for 20M rows of 2 columns, and
+3.5 s -> 3.1 s for 5M rows of 10 columns (scan and grouping included). The names must be a constant (a literal or a query
+parameter), one per value; untyped literals need a cast. No rows gives NULL.
+
 ## Nested Values
 
 Named composite columns are recursively represented as nested protocol maps.
@@ -291,6 +315,12 @@ result format. Benchmark output under `results/` is intentionally untracked.
 Each entry corresponds to one `pg_zerialize--X.Y--X.Z.sql` upgrade script;
 see those files for the exact functions/aggregates each version added.
 
+- **1.13** -- Added the column aggregates `<fmt>_columnar_agg(names text[],
+  VARIADIC "any")` for all seven formats: the same document as
+  `rows_to_<fmt>_columnar(array_agg(row))`, built from the column values.
+- **1.12** -- Added `rows_to_<fmt>_columnar(anyarray)` for all seven formats
+  (including BSON): one `{"column": [values...]}` document per batch instead
+  of an array of row maps.
 - **1.11** -- Added BEVE (`row_to_beve`/`rows_to_beve`, `beve_from_jsonb`/
   `beve_to_jsonb`, builders, aggregates, `beve_populate_record`/
   `beve_populate_recordset`), full parity with the other five protocols.
