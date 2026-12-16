@@ -110,6 +110,11 @@ queries over 400-page ranges: 7.9 s -> 7.1 s for 20M rows of 2 columns, and
 3.5 s -> 3.1 s for 5M rows of 10 columns (scan and grouping included). The names must be a constant (a literal or a query
 parameter), one per value; untyped literals need a cast. No rows gives NULL.
 
+To batch a table by physical page range, `tid_block(tid)` (1.14) returns a
+row's block number: `GROUP BY exchange, tid_block(ctid) / 40`. It replaces
+`(ctid::text::point)[0]`, which prints each tid and parses it back (measured
+at about 37 ns per row).
+
 ## Nested Values
 
 Named composite columns are recursively represented as nested protocol maps.
@@ -315,6 +320,7 @@ result format. Benchmark output under `results/` is intentionally untracked.
 Each entry corresponds to one `pg_zerialize--X.Y--X.Z.sql` upgrade script;
 see those files for the exact functions/aggregates each version added.
 
+- **1.14** -- Added `tid_block(tid)`, a tid's block (page) number.
 - **1.13** -- Added the column aggregates `<fmt>_columnar_agg(names text[],
   VARIADIC "any")` for all seven formats: the same document as
   `rows_to_<fmt>_columnar(array_agg(row))`, built from the column values.

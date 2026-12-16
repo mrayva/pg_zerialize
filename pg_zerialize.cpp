@@ -32,6 +32,7 @@ extern "C" {
 #include "utils/inet.h"
 #include "utils/guc.h"
 #include "utils/uuid.h"
+#include "storage/itemptr.h"
 #include "mb/pg_wchar.h"
 
 #ifdef PG_MODULE_MAGIC
@@ -234,6 +235,9 @@ extern "C" {
     Datum bson_columnar_agg_final(PG_FUNCTION_ARGS);
     Datum beve_columnar_agg_final(PG_FUNCTION_ARGS);
 
+    // tid_block(tid): the block (page) number of a row's ctid
+    Datum tid_block(PG_FUNCTION_ARGS);
+
     PG_FUNCTION_INFO_V1(row_to_flexbuffers);
     PG_FUNCTION_INFO_V1(row_to_msgpack);
     PG_FUNCTION_INFO_V1(row_to_msgpack_slow);
@@ -322,6 +326,7 @@ extern "C" {
     PG_FUNCTION_INFO_V1(ion_columnar_agg_final);
     PG_FUNCTION_INFO_V1(bson_columnar_agg_final);
     PG_FUNCTION_INFO_V1(beve_columnar_agg_final);
+    PG_FUNCTION_INFO_V1(tid_block);
 }
 
 /*
@@ -6152,6 +6157,18 @@ Datum flexbuffers_columnar_agg_final(PG_FUNCTION_ARGS) { return columnar_agg_fin
 Datum ion_columnar_agg_final(PG_FUNCTION_ARGS) { return columnar_agg_final<z::Ion>(fcinfo, "Ion"); }
 Datum bson_columnar_agg_final(PG_FUNCTION_ARGS) { return columnar_agg_final<z::Bson>(fcinfo, "BSON"); }
 Datum beve_columnar_agg_final(PG_FUNCTION_ARGS) { return columnar_agg_final<z::Beve>(fcinfo, "BEVE"); }
+
+// tid_block(tid) -> int8: the block (page) number of a tuple identifier, for
+// cutting a table into batches by physical page range, e.g.
+// GROUP BY tid_block(ctid) / 40. The usual SQL spelling,
+// (ctid::text::point)[0], prints the tid and parses it back as a point.
+// int8 because block numbers go up to 2^32 - 1.
+Datum
+tid_block(PG_FUNCTION_ARGS)
+{
+    ItemPointer tid = PG_GETARG_ITEMPOINTER(0);
+    PG_RETURN_INT64((int64) ItemPointerGetBlockNumberNoCheck(tid));
+}
 
 /*
  * Convert a PostgreSQL record (HeapTupleHeader) to a zerialize dynamic map

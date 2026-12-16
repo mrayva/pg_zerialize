@@ -141,4 +141,10 @@ SELECT msgpack_to_jsonb(msgpack_columnar_agg(ARRAY['f1', 'f2'], x, x::text ORDER
        = '{"f1":[1,2],"f2":["1","2"]}'::jsonb AS msgpack_columnar_agg_works
 FROM generate_series(1, 2) x;
 
+ALTER EXTENSION pg_zerialize UPDATE TO '1.14';
+SELECT extversion = '1.14' AS upgraded_to_1_14
+FROM pg_extension
+WHERE extname = 'pg_zerialize';
+SELECT tid_block('(42,1)'::tid) = 42 AS tid_block_works;
+
 DROP EXTENSION pg_zerialize;

@@ -134,3 +134,23 @@ DROP FUNCTION pgz_agg_parity(text);
 DROP TABLE pgz_agg_src;
 DROP TYPE pgz_agg_mood;
 DROP TYPE pgz_agg_pair;
+-- tid_block(tid): a tid's block number, including the largest one.
+SELECT tid_block('(0,1)'::tid) AS b0,
+       tid_block('(12345,7)'::tid) AS b12345,
+       tid_block('(4294967295,65535)'::tid) AS bmax,
+       tid_block(NULL) IS NULL AS null_in_null_out;
+ b0 | b12345 |    bmax    | null_in_null_out 
+----+--------+------------+------------------
+  0 |  12345 | 4294967295 | t
+(1 row)
+
+CREATE TABLE pgz_agg_pages AS SELECT g FROM generate_series(1, 5000) g;
+SELECT bool_and(tid_block(ctid) = (ctid::text::point)[0]) AS matches_text_form,
+       max(tid_block(ctid)) > 0 AS spans_pages
+FROM pgz_agg_pages;
+ matches_text_form | spans_pages 
+-------------------+-------------
+ t                 | t
+(1 row)
+
+DROP TABLE pgz_agg_pages;
