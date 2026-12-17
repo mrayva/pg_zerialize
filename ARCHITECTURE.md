@@ -60,8 +60,12 @@ and typmod. A cached schema owns:
 - a preencoded MessagePack map header
 - the selected tuple access strategy
 
-Catalog and relation cache callbacks clear this state after relevant DDL. Wide
-schemas use `heap_deform_tuple`; narrow schemas use `heap_getattr`.
+Catalog and relation cache callbacks clear this state after relevant DDL. Row
+schemas of three or more columns are read with one `heap_deform_tuple`;
+one- and two-column schemas use `heap_getattr` per column.
+`heap_getattr` is cheap only at a cached fixed offset. Past a variable-length
+column or a null it walks the row from the start for every later column, so
+deforming wins from three columns up (see `kHybridHeapDeformThreshold`).
 
 ## Direct Path
 

@@ -437,7 +437,16 @@ static MsgpackScalarWriterFn select_msgpack_scalar_writer(ConverterKind kind);
 static MsgpackArrayElemWriterFn select_msgpack_array_elem_writer(ConverterKind kind);
 static inline std::span<const std::byte> datum_bytea_span(Datum value);
 static inline std::span<const std::byte> datum_jsonb_span(Datum value);
-static constexpr size_t kHybridHeapDeformThreshold = 24;
+// Rows of a type with at least this many columns are read with one
+// heap_deform_tuple() rather than a heap_getattr() per column.
+// heap_getattr() is cheap only at a cached fixed offset: past a
+// variable-length column or a null, every later column is found by walking
+// the row from the start (nocachegetattr), quadratic in the columns. Measured
+// on PostgreSQL 18 with row_to_msgpack: deforming is even at 2 columns and
+// faster from 3 (fixed-width rows: 4 columns -6%, 6 -8%, 12 -14%; 7 columns
+// with two text first -24%); 1- and 2-column rows are even or slightly
+// faster with heap_getattr.
+static constexpr size_t kHybridHeapDeformThreshold = 3;
 
 struct TupleDeformScratch {
     static constexpr size_t kInlineCapacity = 64;
